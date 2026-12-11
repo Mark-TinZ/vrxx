@@ -474,6 +474,8 @@ pub struct DaemonConfigOptions {
     #[serde(default)]
     pub block_stun: BlockStunMode,
     #[serde(default)]
+    pub protection_check: bool,
+    #[serde(default)]
     pub enable_fake_dns: bool,
     #[serde(default)]
     pub domain_strategy: DomainStrategy,
@@ -528,6 +530,7 @@ impl Default for DaemonConfigOptions {
             disable_ipv6: false,
             ipv6_mode: Ipv6Mode::Block,
             block_stun: BlockStunMode::Auto,
+            protection_check: false,
             enable_fake_dns: false,
             domain_strategy: DomainStrategy::AsIs,
             routing_mode: RoutingMode::Bypass,
@@ -622,6 +625,7 @@ impl From<&AppSettings> for DaemonConfigOptions {
             disable_ipv6: s.disable_ipv6,
             ipv6_mode: Ipv6Mode::from(s.ipv6_mode.as_str()),
             block_stun: BlockStunMode::from(s.block_stun.as_str()),
+            protection_check: s.protection_check,
             enable_fake_dns: s.enable_fake_dns,
             domain_strategy: DomainStrategy::from(s.domain_strategy.as_str()),
             routing_mode: RoutingMode::from(s.routing_mode.as_str()),

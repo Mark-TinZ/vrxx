@@ -2423,3 +2423,105 @@ msgstr "Пинг: -"
 
 msgid "Server Name"
 msgstr "Имя сервера"
+
+msgid "Reconnecting..."
+msgstr "Переподключение..."
+
+msgid "Network blocked"
+msgstr "Сеть заблокирована"
+
+msgid "Network blocked by Kill Switch"
+msgstr "Сеть заблокирована Kill Switch"
+
+msgid "All traffic outside the VPN tunnel is blocked to prevent IP leaks. You can retry the connection or release the firewall block."
+msgstr "Весь трафик вне VPN-туннеля заблокирован для защиты от утечек IP. Вы можете повторить подключение или снять блокировку."
+
+msgid "Release Block"
+msgstr "Снять блокировку"
+
+msgid "Retry Connection"
+msgstr "Повторить подключение"
+
+msgid "Kill Switch block released"
+msgstr "Блокировка Kill Switch снята"
+
+msgid "Proxy mode: limited protection against WebRTC/UDP leaks"
+msgstr "Режим прокси: ограниченная защита от WebRTC/UDP-утечек"
+
+msgid "Details"
+msgstr "Подробнее"
+
+msgid "Enable TUN mode in Settings for full WebRTC/UDP leak protection"
+msgstr "Включите режим TUN в настройках для полной защиты от WebRTC/UDP-утечек"
+
+msgid "Actions…"
+msgstr "Действия…"
+
+msgid "Leak Protection & Resilience"
+msgstr "Защита от утечек и отказоустойчивость"
+
+msgid "Prevent IP, DNS, IPv6, and WebRTC leaks and recover automatically after drops"
+msgstr "Предотвращение утечек IP, DNS, IPv6, WebRTC и автовосстановление после обрывов"
+
+msgid "Kill Switch (nftables)"
+msgstr "Kill Switch (nftables)"
+
+msgid "Block traffic outside the VPN tunnel on disconnect or crash"
+msgstr "Блокировать трафик вне VPN-туннеля при обрыве или падении ядра"
+
+msgid "Auto-reconnect"
+msgstr "Автопереподключение"
+
+msgid "Restore VPN automatically after drops or system sleep"
+msgstr "Автоматически восстанавливать VPN после обрывов или выхода из сна"
+
+msgid "IPv6 Handling"
+msgstr "Обработка IPv6"
+
+msgid "Block IPv6 or route it inside the VPN tunnel"
+msgstr "Блокировать IPv6 или направлять его внутрь VPN-туннеля"
+
+msgid "Block all IPv6"
+msgstr "Блокировать весь IPv6"
+
+msgid "Route via VPN tunnel"
+msgstr "Направлять через VPN-туннель"
+
+msgid "WebRTC / STUN Protection"
+msgstr "Защита от WebRTC / STUN"
+
+msgid "Block STUN/TURN ports when outbound lacks UDP support"
+msgstr "Блокировать порты STUN/TURN, если протокол не поддерживает UDP"
+
+msgid "Automatic"
+msgstr "Автоматически"
+
+msgid "Always block"
+msgstr "Всегда блокировать"
+
+msgid "Off"
+msgstr "Выключено"
+
+msgid "Direct DNS Resolver"
+msgstr "DNS для прямых доменов"
+
+msgid "Encrypted DoH resolver for direct country domains"
+msgstr "Шифрованный DoH-резолвер для доменов прямых стран"
+
+msgid "Cloudflare (DoH)"
+msgstr "Cloudflare (DoH)"
+
+msgid "Google (DoH)"
+msgstr "Google (DoH)"
+
+msgid "Quad9 (DoH)"
+msgstr "Quad9 (DoH)"
+
+msgid "AdGuard (DoH)"
+msgstr "AdGuard (DoH)"
+
+msgid "Yandex (DoH)"
+msgstr "Яндекс (DoH)"
+
+msgid "System DNS"
+msgstr "Системный DNS"

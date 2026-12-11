@@ -303,6 +303,9 @@ pub struct AppSettings {
     /// Политика блокировки STUN/TURN для защиты от WebRTC-утечек ("auto" | "on" | "off")
     #[serde(default = "default_block_stun")]
     pub block_stun: String,
+    /// Автоматическая самопроверка защиты туннеля после подключения
+    #[serde(default = "default_protection_check")]
+    pub protection_check: bool,
     /// Список кодов стран (ISO-3166), направляемых напрямую в режиме умной маршрутизации
     #[serde(default)]
     pub direct_countries: Vec<String>,
@@ -356,6 +359,9 @@ fn default_ipv6_mode() -> String {
 }
 fn default_block_stun() -> String {
     "auto".to_string()
+}
+fn default_protection_check() -> bool {
+    true
 }
 fn default_theme() -> String {
     "default".to_string()
@@ -513,6 +519,7 @@ impl AppSettings {
             health_check_urls: default_health_check_urls(),
             ipv6_mode: default_ipv6_mode(),
             block_stun: default_block_stun(),
+            protection_check: default_protection_check(),
             direct_countries: Vec::new(),
             direct_dns: default_direct_dns(),
             groups: Vec::new(),

@@ -801,18 +801,18 @@ impl ProxyManager {
         }
 
         // Фоновая самопроверка egress-локации строго через туннель (без хранения реального IP)
-        {
-            let ks_engaged = self.kill_switch.state().await.engaged;
-            let mut prot = self.protection_status.lock().await;
-            *prot = ProtectionStatus {
-                level: ProtectionLevel::Checking,
-                egress_country: None,
-                egress_city: None,
-                kill_switch_engaged: ks_engaged,
-                tun_mode: options.tun_mode,
-            };
-        }
-        {
+        if options.protection_check {
+            {
+                let ks_engaged = self.kill_switch.state().await.engaged;
+                let mut prot = self.protection_status.lock().await;
+                *prot = ProtectionStatus {
+                    level: ProtectionLevel::Checking,
+                    egress_country: None,
+                    egress_city: None,
+                    kill_switch_engaged: ks_engaged,
+                    tun_mode: options.tun_mode,
+                };
+            }
             let prot_arc = self.protection_status.clone();
             let ks_arc = self.kill_switch.clone();
             let socks_port = options.socks_port;

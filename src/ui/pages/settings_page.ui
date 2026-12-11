@@ -204,6 +204,85 @@
             </child>
 
             <!-- ============================================================= -->
+            <!-- СЕКЦИЯ 2.5: ЗАЩИТА ОТ УТЕЧЕК И ОТКАЗОУСТОЙЧИВОСТЬ            -->
+            <!-- ============================================================= -->
+            <child>
+              <object class="AdwPreferencesGroup">
+                <property name="title" translatable="yes">Leak Protection &amp; Resilience</property>
+                <property name="description" translatable="yes">Prevent IP, DNS, IPv6, and WebRTC leaks and recover automatically after drops</property>
+
+                <!-- Kill Switch (nftables) -->
+                <child>
+                  <object class="AdwSwitchRow" id="kill_switch_row">
+                    <property name="title" translatable="yes">Kill Switch (nftables)</property>
+                    <property name="subtitle" translatable="yes">Block traffic outside the VPN tunnel on disconnect or crash</property>
+                  </object>
+                </child>
+
+                <!-- Автоматическое переподключение -->
+                <child>
+                  <object class="AdwSwitchRow" id="auto_reconnect_row">
+                    <property name="title" translatable="yes">Auto-reconnect</property>
+                    <property name="subtitle" translatable="yes">Restore VPN automatically after drops or system sleep</property>
+                  </object>
+                </child>
+
+                <!-- Обработка IPv6 -->
+                <child>
+                  <object class="AdwComboRow" id="ipv6_mode_row">
+                    <property name="title" translatable="yes">IPv6 Handling</property>
+                    <property name="subtitle" translatable="yes">Block IPv6 or route it inside the VPN tunnel</property>
+                    <property name="model">
+                      <object class="GtkStringList">
+                        <items>
+                          <item translatable="yes">Block all IPv6</item>
+                          <item translatable="yes">Route via VPN tunnel</item>
+                        </items>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+
+                <!-- Защита от WebRTC / STUN -->
+                <child>
+                  <object class="AdwComboRow" id="block_stun_row">
+                    <property name="title" translatable="yes">WebRTC / STUN Protection</property>
+                    <property name="subtitle" translatable="yes">Block STUN/TURN ports when outbound lacks UDP support</property>
+                    <property name="model">
+                      <object class="GtkStringList">
+                        <items>
+                          <item translatable="yes">Automatic</item>
+                          <item translatable="yes">Always block</item>
+                          <item translatable="yes">Off</item>
+                        </items>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+
+                <!-- Защищённый DNS для прямых доменов -->
+                <child>
+                  <object class="AdwComboRow" id="direct_dns_row">
+                    <property name="title" translatable="yes">Direct DNS Resolver</property>
+                    <property name="subtitle" translatable="yes">Encrypted DoH resolver for direct country domains</property>
+                    <property name="model">
+                      <object class="GtkStringList">
+                        <items>
+                          <item translatable="yes">Cloudflare (DoH)</item>
+                          <item translatable="yes">Google (DoH)</item>
+                          <item translatable="yes">Quad9 (DoH)</item>
+                          <item translatable="yes">AdGuard (DoH)</item>
+                          <item translatable="yes">Yandex (DoH)</item>
+                          <item translatable="yes">System DNS</item>
+                        </items>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+              </object>
+            </child>
+
+            <!-- ============================================================= -->
             <!-- СЕКЦИЯ 3: РАСШИРЕННАЯ ОПТИМИЗАЦИЯ (ADVANCED CONNECTION)       -->
             <!-- ============================================================= -->
             <child>

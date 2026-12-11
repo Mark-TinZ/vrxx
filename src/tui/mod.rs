@@ -99,7 +99,13 @@ async fn run_app(
                     app.push_log(format!("[{}] {}", level.as_str().to_uppercase(), message));
                 }
                 crate::daemon::DaemonEvent::StatusChanged(status) => {
-                    app.status = status.to_string();
+                    app.status = match status {
+                        crate::protocol::DaemonStatus::Reconnecting { .. } => {
+                            "Reconnecting".to_string()
+                        }
+                        crate::protocol::DaemonStatus::Blocked => "Blocked".to_string(),
+                        other => other.to_string(),
+                    };
                     if status != crate::protocol::DaemonStatus::Connected {
                         app.is_connected = false;
                         app.reset_traffic();

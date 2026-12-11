@@ -50,9 +50,12 @@ mod imp {
         pub header_actions_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub btn_add_compact_menu: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub status_banner: TemplateChild<adw::Banner>,
 
         pub model: RefCell<Option<gio::ListStore>>,
         pub action_group: RefCell<Option<gio::SimpleActionGroup>>,
+        pub banner_mode: RefCell<String>,
 
         pub start_time: RefCell<Option<std::time::Instant>>,
         pub last_key_switch: RefCell<Option<std::time::Instant>>,
@@ -74,6 +77,7 @@ mod imp {
         fn class_init(klass: &mut Self::Class) {
             VrxxVpnKeyRow::static_type();
             adw::WindowTitle::static_type();
+            adw::Banner::static_type();
             adw::ExpanderRow::static_type();
             adw::Breakpoint::static_type();
             adw::BreakpointBin::static_type();
@@ -682,6 +686,58 @@ impl VrxxVpnPage {
             }
         });
 
+        // Обработчик кнопки AdwBanner (Blocked / Reconnecting / Proxy warning)
+        let page_weak_banner = self.downgrade();
+        self.imp().status_banner.connect_button_clicked(move |_| {
+            let Some(page) = page_weak_banner.upgrade() else {
+                return;
+            };
+            let mode = page.imp().banner_mode.borrow().clone();
+            match mode.as_str() {
+                "reconnecting" => {
+                    page.disconnect();
+                }
+                "blocked" => {
+                    let dialog = adw::AlertDialog::builder()
+                        .heading(gettext("Network blocked by Kill Switch"))
+                        .body(gettext("All traffic outside the VPN tunnel is blocked to prevent IP leaks. You can retry the connection or release the firewall block."))
+                        .build();
+                    dialog.add_response("cancel", &gettext("Cancel"));
+                    dialog.add_response("release", &gettext("Release Block"));
+                    dialog.add_response("retry", &gettext("Retry Connection"));
+                    dialog.set_default_response(Some("retry"));
+                    dialog.set_response_appearance("retry", adw::ResponseAppearance::Suggested);
+                    dialog.set_response_appearance(
+                        "release",
+                        adw::ResponseAppearance::Destructive,
+                    );
+
+                    let page_weak_dlg = page.downgrade();
+                    if let Some(root) = page.root().and_downcast::<gtk::Window>() {
+                        glib::MainContext::default().spawn_local(async move {
+                            let resp = dialog.choose_future(&root).await;
+                            let client = crate::ipc::DaemonClient::new();
+                            if resp == "retry" {
+                                let _ = client.retry_proxy().await;
+                            } else if resp == "release" {
+                                let _ = client.release_killswitch().await;
+                                if let Some(p) = page_weak_dlg.upgrade() {
+                                    p.imp().status_banner.set_revealed(false);
+                                    p.show_toast(&gettext("Kill Switch block released"));
+                                }
+                            }
+                        });
+                    }
+                }
+                "proxy_warning" => {
+                    page.show_toast(&gettext(
+                        "Enable TUN mode in Settings for full WebRTC/UDP leak protection",
+                    ));
+                }
+                _ => {}
+            }
+        });
+
         // Отслеживание запросов на перезапуск ядра из настроек
         let page_weak_restart = self.downgrade();
         glib::spawn_future_local(async move {
@@ -849,6 +905,19 @@ impl VrxxVpnPage {
 
         match status {
             DaemonStatus::Connected => {
+                let s = crate::settings::SettingsManager::new().load();
+                if !s.tun_mode {
+                    *imp.banner_mode.borrow_mut() = "proxy_warning".to_string();
+                    imp.status_banner.set_title(&gettext(
+                        "Proxy mode: limited protection against WebRTC/UDP leaks",
+                    ));
+                    imp.status_banner
+                        .set_button_label(Some(&gettext("Details")));
+                    imp.status_banner.set_revealed(true);
+                } else {
+                    *imp.banner_mode.borrow_mut() = String::new();
+                    imp.status_banner.set_revealed(false);
+                }
                 // Если идет процедура E2E-верификации для конкретного ключа,
                 // не вмешиваемся в состояние ключей до завершения проверки
                 if imp.connecting_target_url.borrow().is_some() {
@@ -907,6 +976,8 @@ impl VrxxVpnPage {
                 }
             }
             DaemonStatus::Disconnected => {
+                *imp.banner_mode.borrow_mut() = String::new();
+                imp.status_banner.set_revealed(false);
                 // Проверяем, находимся ли мы в процессе подключения или переключения профиля
                 let is_connecting_target = imp.connecting_target_url.borrow().is_some();
                 let is_switching_loading = imp.model.borrow().as_ref().is_some_and(|model| {
@@ -949,27 +1020,42 @@ impl VrxxVpnPage {
                 }
             }
             DaemonStatus::Connecting => {
+                *imp.banner_mode.borrow_mut() = String::new();
+                imp.status_banner.set_revealed(false);
                 imp.window_title.set_subtitle(&gettext("Connecting..."));
                 if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
                     w.update_status_state("Connecting", None);
                 }
             }
             DaemonStatus::Disconnecting => {
+                *imp.banner_mode.borrow_mut() = String::new();
+                imp.status_banner.set_revealed(false);
                 imp.window_title.set_subtitle(&gettext("Disconnecting..."));
             }
             DaemonStatus::Reconnecting {
                 attempt,
                 next_retry_in,
             } => {
-                imp.window_title.set_subtitle(&format!(
+                *imp.banner_mode.borrow_mut() = "reconnecting".to_string();
+                let banner_text = format!(
                     "{} ({attempt}, {next_retry_in}s)",
                     gettext("Reconnecting...")
-                ));
+                );
+                imp.status_banner.set_title(&banner_text);
+                imp.status_banner.set_button_label(Some(&gettext("Cancel")));
+                imp.status_banner.set_revealed(true);
+                imp.window_title.set_subtitle(&banner_text);
                 if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
                     w.update_status_state("Connecting", None);
                 }
             }
             DaemonStatus::Blocked => {
+                *imp.banner_mode.borrow_mut() = "blocked".to_string();
+                imp.status_banner
+                    .set_title(&gettext("Network blocked by Kill Switch"));
+                imp.status_banner
+                    .set_button_label(Some(&gettext("Actions…")));
+                imp.status_banner.set_revealed(true);
                 imp.connecting_target_url.replace(None);
                 imp.window_title.set_subtitle(&gettext("Network blocked"));
                 if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
@@ -977,6 +1063,8 @@ impl VrxxVpnPage {
                 }
             }
             DaemonStatus::Error => {
+                *imp.banner_mode.borrow_mut() = String::new();
+                imp.status_banner.set_revealed(false);
                 imp.connecting_target_url.replace(None);
                 imp.window_title.set_subtitle(&gettext("Connection error"));
                 if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
