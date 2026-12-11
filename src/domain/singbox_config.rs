@@ -24,6 +24,22 @@ use crate::settings::AppSettings;
 use serde_json::json;
 use std::str::FromStr;
 
+/// Домены системной проверки связности ОС (NetworkManager, GNOME, KDE, Firefox, Apple, Microsoft).
+/// Исключаются из FakeIP и направляются через `local-dns` + `direct`, чтобы проверка связности
+/// через `SO_BINDTODEVICE` на физическом интерфейсе (например, `wlan0`) не упиралась в `198.18.0.0/15`.
+pub const CONNECTIVITY_CHECK_DOMAINS: &[&str] = &[
+    "ping.archlinux.org",
+    "nmcheck.gnome.org",
+    "connectivity-check.ubuntu.com",
+    "networkcheck.kde.org",
+    "fedoraproject.org",
+    "connectivitycheck.gstatic.com",
+    "detectportal.firefox.com",
+    "captive.apple.com",
+    "www.msftconnecttest.com",
+    "www.msftncsi.com",
+];
+
 /// Извлекает и формирует исходящий узел (Outbound) и endpoints (для WireGuard) для заданного ключа.
 pub fn build_proxy_outbound_and_endpoints(
     parsed_key: &ParsedKey,
@@ -729,6 +745,13 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }));
     }
 
+    // Исключение доменов системной проверки связности ОС (NetworkManager и др.) из проксирования,
+    // чтобы сокеты с SO_BINDTODEVICE (например, на wlan0) корректно проверяли доступ в сеть.
+    rules.push(json!({
+        "domain": CONNECTIVITY_CHECK_DOMAINS,
+        "outbound": "direct"
+    }));
+
     // Обход самого адреса прокси-сервера (direct)
     if !parsed_key.host.is_empty() {
         if std::net::IpAddr::from_str(&parsed_key.host).is_ok() {
@@ -777,6 +800,12 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
             "action": "reject"
         }));
     }
+
+    // Домены проверки связности ОС всегда резолвятся реальным IP через local-dns до правил FakeIP
+    dns_rules.push(json!({
+        "domain": CONNECTIVITY_CHECK_DOMAINS,
+        "server": "local-dns"
+    }));
 
     // Принудительный резолвинг Google через remote-dns (или fake-dns)
     dns_rules.push(json!({
@@ -1319,5 +1348,52 @@ mod tests {
             .unwrap()
             .iter()
             .any(|i| i["type"] == "tun"));
+    }
+
+    #[test]
+    fn test_connectivity_check_domains_bypass_fakeip() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::DaemonConfigOptions;
+
+        let key = parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&sni=gateway.example.com#TestKey").unwrap();
+        let options = DaemonConfigOptions {
+            tun_mode: true,
+            enable_fake_dns: true,
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &options)).unwrap();
+
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        let connectivity_dns_idx = dns_rules
+            .iter()
+            .position(|r| {
+                r["server"] == "local-dns"
+                    && r["domain"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|x| x == "ping.archlinux.org"))
+            })
+            .expect("Должно быть DNS-правило local-dns для доменов проверки связности");
+        let fake_dns_idx = dns_rules
+            .iter()
+            .position(|r| r["server"] == "fake-dns" && r.get("inbound").is_some())
+            .expect("Должно быть catch-all правило fake-dns");
+        assert!(
+            connectivity_dns_idx < fake_dns_idx,
+            "Правило local-dns для connectivity-check должно стоять раньше fake-dns"
+        );
+
+        let route_rules = val["route"]["rules"].as_array().unwrap();
+        assert!(
+            route_rules.iter().any(|r| {
+                r["outbound"] == "direct"
+                    && r["domain"].as_array().is_some_and(|d| {
+                        d.iter().any(|x| x == "ping.archlinux.org")
+                            && d.iter().any(|x| x == "nmcheck.gnome.org")
+                    })
+            }),
+            "Домены проверки связности должны иметь direct-правило в route.rules"
+        );
     }
 }
