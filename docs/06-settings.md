@@ -61,7 +61,9 @@
 | `keys` | Vec<VpnKeyData>| `[]` | Список VPN-ключей (в памяти; сохраняется в зашифрованном `data.dat`) |
 | `whitelist` | Vec<String>| `[]` | Белый список доменов |
 | `enable_routing` | bool | `true` | Активировать продвинутую маршрутизацию |
-| `routing_mode` | String | `"bypass"` | Режим маршрутизации: `"bypass"` (обход для регионов) или `"proxy"` (только для регионов) |
+| `routing_mode` | String | `"bypass"` | Режим маршрутизации: `"full"` (полная защита), `"smart"` (страны через SRS + DoH), `"compat"` (совместимый), `"bypass"` / `"proxy"` |
+| `direct_countries` | Vec<String> | `[]` | Список кодов стран (ISO-3166: `ru`, `cn`, `ir`, `by`, `kz`, `tr`, `ua`) для прямого маршрута |
+| `direct_dns` | String | `"cloudflare"` | Пресет шифрованного DoH для прямых доменов (`"cloudflare"`, `"google"`, `"quad9"`, `"adguard"`, `"yandex"`, `"system"`) |
 | `route_ru` | bool | `true` | Подключить правила для РФ (legacy флаг) |
 | `route_ru_sites` | bool | `true` | Направлять сайты РФ напрямую (`geosite-ru`) |
 | `route_ru_ips` | bool | `true` | Направлять IP РФ напрямую (`geoip-ru`) |

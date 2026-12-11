@@ -970,18 +970,21 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }),
     ];
 
-    let direct_doh_ip = if settings.routing_mode == RoutingMode::Compat {
+    let direct_doh_ip = if is_full_protection
+        || direct_geosite_tags.is_empty()
+        || settings.routing_mode == RoutingMode::Compat
+    {
         None
     } else {
         settings.direct_dns.doh_server_ip()
     };
 
     let direct_dns_tag = if let Some(ip) = direct_doh_ip {
+        // В sing-box 1.13+ для прямого DoH поле detour не указывается (иначе ошибка "detour to an empty direct outbound makes no sense")
         dns_servers.push(json!({
             "tag": "direct-dns",
             "type": "https",
-            "server": ip,
-            "detour": "direct"
+            "server": ip
         }));
         "direct-dns"
     } else {
@@ -1838,7 +1841,7 @@ mod tests {
             s["tag"] == "direct-dns"
                 && s["type"] == "https"
                 && s["server"] == "9.9.9.9"
-                && s["detour"] == "direct"
+                && s.get("detour").is_none()
         }));
 
         let dns_rules = val["dns"]["rules"].as_array().unwrap();
