@@ -20,6 +20,7 @@
 
 use super::events::{DaemonEvent, EventManager, LogSource};
 use super::killswitch::{KillSwitch, KillSwitchPolicy};
+use super::supervisor::{self, ReconnectTracker};
 pub use crate::protocol::StartProxyRequest;
 use crate::protocol::{CoreType, DaemonStatus, KillSwitchState, LogLevel, ReleaseReason};
 
@@ -154,6 +155,7 @@ struct TelemetryState {
 }
 
 /// Основной менеджер жизненного цикла прокси-процесса.
+#[derive(Clone)]
 pub struct ProxyManager {
     child_pid: Arc<Mutex<Option<u32>>>,
     status: Arc<Mutex<DaemonStatus>>,
@@ -162,6 +164,10 @@ pub struct ProxyManager {
     kill_switch: Arc<KillSwitch>,
     telemetry_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     telemetry_state: Arc<Mutex<TelemetryState>>,
+    last_request: Arc<Mutex<Option<StartProxyRequest>>>,
+    health_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    reconnect_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    reconnect_tracker: Arc<Mutex<ReconnectTracker>>,
 }
 
 impl ProxyManager {
@@ -183,6 +189,10 @@ impl ProxyManager {
             kill_switch,
             telemetry_handle: Arc::new(Mutex::new(None)),
             telemetry_state: Arc::new(Mutex::new(TelemetryState::default())),
+            last_request: Arc::new(Mutex::new(None)),
+            health_handle: Arc::new(Mutex::new(None)),
+            reconnect_handle: Arc::new(Mutex::new(None)),
+            reconnect_tracker: Arc::new(Mutex::new(ReconnectTracker::default())),
         }
     }
 
@@ -233,16 +243,221 @@ impl ProxyManager {
         pid.is_some()
     }
 
+    /// Останавливает фоновую задачу health-check.
+    async fn stop_health_check(&self) {
+        if let Some(handle) = self.health_handle.lock().await.take() {
+            handle.abort();
+        }
+    }
+
+    /// Останавливает фоновую задачу автопереподключения.
+    async fn stop_reconnect_loop(&self) {
+        if let Some(handle) = self.reconnect_handle.lock().await.take() {
+            handle.abort();
+        }
+    }
+
+    /// Повторяет запуск последнего сохранённого профиля (например, из состояния `Blocked`).
+    pub async fn retry_proxy(&self) -> anyhow::Result<()> {
+        let req = {
+            let guard = self.last_request.lock().await;
+            guard.clone()
+        }
+        .ok_or_else(|| anyhow::anyhow!("No previous proxy configuration to retry"))?;
+
+        self.stop_reconnect_loop().await;
+        self.stop_health_check().await;
+        {
+            let mut tracker = self.reconnect_tracker.lock().await;
+            *tracker = ReconnectTracker::new(req.options.max_reconnect_attempts);
+        }
+
+        let preserve_ks = self.kill_switch.state().await.engaged;
+        if self.is_running().await {
+            self.stop_core_only().await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        self.launch_core(req, preserve_ks).await
+    }
+
+    /// Реакция на пробуждение системы (`PrepareForSleep(false)`): немедленный health-check.
+    pub async fn handle_system_resume(&self) {
+        if self.get_status().await != DaemonStatus::Connected {
+            return;
+        }
+        let req = {
+            let guard = self.last_request.lock().await;
+            guard.clone()
+        };
+        let Some(req) = req else {
+            return;
+        };
+        if !req.options.auto_reconnect {
+            return;
+        }
+        let healthy = supervisor::check_tunnel_health(
+            req.options.socks_port,
+            &req.options.health_check_urls,
+            Duration::from_secs(5),
+        )
+        .await;
+        if !healthy {
+            tracing::warn!("Tunnel health check failed after system resume; initiating reconnect");
+            self.trigger_reconnect("system_resume").await;
+        }
+    }
+
+    /// Запускает цикл автопереподключения с backoff, если он ещё не активен.
+    pub async fn trigger_reconnect(&self, reason: &str) {
+        let mut handle_guard = self.reconnect_handle.lock().await;
+        if let Some(existing) = handle_guard.as_ref() {
+            if !existing.is_finished() {
+                tracing::debug!("Reconnect loop already active, skipping trigger ({reason})");
+                return;
+            }
+        }
+
+        tracing::info!("Scheduling auto-reconnect loop (reason: {reason})");
+        let pm = self.clone();
+        let handle = tokio::spawn(async move {
+            pm.run_reconnect_loop().await;
+        });
+        *handle_guard = Some(handle);
+    }
+
+    fn run_reconnect_loop(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                let req = {
+                    let guard = self.last_request.lock().await;
+                    guard.clone()
+                };
+                let Some(req) = req else {
+                    break;
+                };
+
+                let next = {
+                    let mut tracker = self.reconnect_tracker.lock().await;
+                    tracker.next_attempt()
+                };
+
+                let Some((attempt, delay_secs)) = next else {
+                    tracing::error!("Auto-reconnect attempts exhausted");
+                    let ks_engaged = self.kill_switch.state().await.engaged;
+                    let final_status = if ks_engaged {
+                        DaemonStatus::Blocked
+                    } else {
+                        DaemonStatus::Error
+                    };
+                    {
+                        let mut status = self.status.lock().await;
+                        *status = final_status;
+                        self.event_manager
+                            .broadcast(DaemonEvent::StatusChanged(final_status));
+                    }
+                    break;
+                };
+
+                {
+                    let mut status = self.status.lock().await;
+                    if *status == DaemonStatus::Disconnecting
+                        || *status == DaemonStatus::Disconnected
+                    {
+                        break;
+                    }
+                    let st = DaemonStatus::Reconnecting {
+                        attempt,
+                        next_retry_in: delay_secs,
+                    };
+                    *status = st;
+                    self.event_manager.broadcast(DaemonEvent::StatusChanged(st));
+                }
+
+                tracing::info!("Auto-reconnect attempt {} in {}s...", attempt, delay_secs);
+                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+
+                {
+                    let status = self.status.lock().await;
+                    if *status == DaemonStatus::Disconnecting
+                        || *status == DaemonStatus::Disconnected
+                    {
+                        break;
+                    }
+                }
+
+                if self.is_running().await {
+                    self.stop_core_only().await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+
+                match self.launch_core(req, true).await {
+                    Ok(()) => {
+                        tracing::info!("Auto-reconnect succeeded on attempt {}", attempt);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Auto-reconnect attempt {} failed: {}", attempt, e);
+                    }
+                }
+            }
+
+            let mut handle_guard = self.reconnect_handle.lock().await;
+            *handle_guard = None;
+        })
+    }
+
+    /// Останавливает только дочерний процесс ядра и телеметрию, не трогая Kill Switch.
+    async fn stop_core_only(&self) {
+        self.stop_health_check().await;
+        self.stop_telemetry().await;
+        let pid_opt = {
+            let guard = self.child_pid.lock().await;
+            *guard
+        };
+        if let Some(pid) = pid_opt {
+            #[cfg(unix)]
+            {
+                let _ = signal::kill(Pid::from_raw(pid as i32), Signal::SIGINT);
+            }
+            let start = tokio::time::Instant::now();
+            let mut exited = false;
+            while start.elapsed() < Duration::from_secs(2) {
+                #[cfg(unix)]
+                {
+                    if signal::kill(Pid::from_raw(pid as i32), None).is_err() {
+                        exited = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !exited {
+                #[cfg(unix)]
+                {
+                    let _ = signal::kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                }
+            }
+            if let Some(stop_tx) = self.stop_tx.lock().await.take() {
+                let _ = stop_tx.send(());
+            }
+            let mut pid_guard = self.child_pid.lock().await;
+            *pid_guard = None;
+        }
+    }
+
     /// Запускает процесс ядра с выполнением 4-уровневого конвейера валидации.
     pub async fn start_proxy(&self, request: StartProxyRequest) -> anyhow::Result<()> {
-        let StartProxyRequest {
-            core_type,
-            profile,
-            options,
-        } = request;
-
-        if core_type != CoreType::SingBox {
-            anyhow::bail!("Unsupported proxy core type: {:?}", core_type);
+        self.stop_reconnect_loop().await;
+        self.stop_health_check().await;
+        {
+            let mut guard = self.last_request.lock().await;
+            *guard = Some(request.clone());
+        }
+        {
+            let mut tracker = self.reconnect_tracker.lock().await;
+            *tracker = ReconnectTracker::new(request.options.max_reconnect_attempts);
         }
 
         if self.is_running().await {
@@ -251,6 +466,24 @@ impl ProxyManager {
             );
             self.stop_proxy().await?;
             tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        self.launch_core(request, false).await
+    }
+
+    async fn launch_core(
+        &self,
+        request: StartProxyRequest,
+        preserve_killswitch: bool,
+    ) -> anyhow::Result<()> {
+        let StartProxyRequest {
+            core_type,
+            profile,
+            options,
+        } = request;
+
+        if core_type != CoreType::SingBox {
+            anyhow::bail!("Unsupported proxy core type: {:?}", core_type);
         }
 
         {
@@ -442,41 +675,51 @@ impl ProxyManager {
         // =========================================================================
         let mut kill_switch_engaged_here = false;
         if options.tun_mode && options.kill_switch {
-            if let Err(e) = self.kill_switch.probe_nft_bin().await {
-                let err_msg = format!("KillSwitchUnavailable: {e}");
-                tracing::error!("{err_msg}");
-                {
-                    let mut status = self.status.lock().await;
-                    *status = DaemonStatus::Error;
-                    self.event_manager
-                        .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
-                }
-                anyhow::bail!("{err_msg}");
-            }
-
             let server_ips = resolve_host_ips(&profile.host, profile.port).await;
-            let policy = KillSwitchPolicy {
-                tun_interface: "vrxx-tun".to_string(),
-                routing_mark: crate::domain::singbox_config::SINGBOX_ROUTING_MARK,
-                server_ips,
-                server_port: profile.port,
-                bypass_lan: options.bypass_lan,
-                allow_ipv6_tunnel: !options.disable_ipv6,
-                persistent: options.kill_switch_persistent,
-            };
+            let already_engaged = preserve_killswitch && self.kill_switch.state().await.engaged;
 
-            if let Err(e) = self.kill_switch.engage(policy).await {
-                let err_msg = format!("Failed to engage kill switch: {e}");
-                tracing::error!("{err_msg}");
-                {
-                    let mut status = self.status.lock().await;
-                    *status = DaemonStatus::Error;
-                    self.event_manager
-                        .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+            if already_engaged {
+                if !server_ips.is_empty() {
+                    if let Err(e) = self.kill_switch.update_server_endpoint(server_ips).await {
+                        tracing::warn!("Failed to refresh kill switch server IPs: {e}");
+                    }
                 }
-                anyhow::bail!("{err_msg}");
+            } else {
+                if let Err(e) = self.kill_switch.probe_nft_bin().await {
+                    let err_msg = format!("KillSwitchUnavailable: {e}");
+                    tracing::error!("{err_msg}");
+                    {
+                        let mut status = self.status.lock().await;
+                        *status = DaemonStatus::Error;
+                        self.event_manager
+                            .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+                    }
+                    anyhow::bail!("{err_msg}");
+                }
+
+                let policy = KillSwitchPolicy {
+                    tun_interface: "vrxx-tun".to_string(),
+                    routing_mark: crate::domain::singbox_config::SINGBOX_ROUTING_MARK,
+                    server_ips,
+                    server_port: profile.port,
+                    bypass_lan: options.bypass_lan,
+                    allow_ipv6_tunnel: !options.disable_ipv6,
+                    persistent: options.kill_switch_persistent,
+                };
+
+                if let Err(e) = self.kill_switch.engage(policy).await {
+                    let err_msg = format!("Failed to engage kill switch: {e}");
+                    tracing::error!("{err_msg}");
+                    {
+                        let mut status = self.status.lock().await;
+                        *status = DaemonStatus::Error;
+                        self.event_manager
+                            .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+                    }
+                    anyhow::bail!("{err_msg}");
+                }
+                kill_switch_engaged_here = true;
             }
-            kill_switch_engaged_here = true;
         }
 
         // =========================================================================
@@ -540,6 +783,44 @@ impl ProxyManager {
             *status = DaemonStatus::Connected;
             self.event_manager
                 .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Connected));
+        }
+
+        {
+            let mut tracker = self.reconnect_tracker.lock().await;
+            tracker.on_connected();
+        }
+
+        self.stop_health_check().await;
+        if options.auto_reconnect && options.health_check_interval_secs > 0 {
+            let interval_secs = options.health_check_interval_secs as u64;
+            let socks_port = options.socks_port;
+            let urls = options.health_check_urls.clone();
+            let pm_health = self.clone();
+            let health_task = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+                interval.tick().await;
+                let mut consecutive_failures = 0u32;
+                loop {
+                    interval.tick().await;
+                    if pm_health.get_status().await != DaemonStatus::Connected {
+                        break;
+                    }
+                    let ok =
+                        supervisor::check_tunnel_health(socks_port, &urls, Duration::from_secs(5))
+                            .await;
+                    if ok {
+                        consecutive_failures = 0;
+                    } else {
+                        consecutive_failures += 1;
+                        tracing::warn!("Tunnel health check failed ({}/2)", consecutive_failures);
+                        if consecutive_failures >= 2 {
+                            pm_health.trigger_reconnect("health_check_failed").await;
+                            break;
+                        }
+                    }
+                }
+            });
+            *self.health_handle.lock().await = Some(health_task);
         }
 
         // =========================================================================
@@ -733,8 +1014,11 @@ impl ProxyManager {
         let kill_switch_arc = self.kill_switch.clone();
         let telemetry_handle_arc = self.telemetry_handle.clone();
         let telemetry_state_arc = self.telemetry_state.clone();
+        let auto_reconnect = options.auto_reconnect;
+        let pm_for_exit = self.clone();
 
         tokio::spawn(async move {
+            let mut trigger_reconnect_on_exit = false;
             tokio::select! {
                 res = child.wait() => {
                     {
@@ -755,9 +1039,13 @@ impl ProxyManager {
                                         "Kill switch remains ENGAGED after unexpected core exit to prevent leaks"
                                     );
                                 }
-                                *status = DaemonStatus::Error;
-                                event_manager
-                                    .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+                                if auto_reconnect {
+                                    trigger_reconnect_on_exit = true;
+                                } else {
+                                    *status = DaemonStatus::Error;
+                                    event_manager
+                                        .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+                                }
                             } else {
                                 tracing::debug!("Core (PID {}) exited with status: {}", child_pid, exit_status);
                             }
@@ -765,9 +1053,13 @@ impl ProxyManager {
                         Err(e) => {
                             tracing::error!("Error waiting for core process (PID {}): {}", child_pid, e);
                             let mut status = status_arc.lock().await;
-                            *status = DaemonStatus::Error;
-                            event_manager
-                                .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+                            if auto_reconnect && *status != DaemonStatus::Disconnecting && *status != DaemonStatus::Disconnected {
+                                trigger_reconnect_on_exit = true;
+                            } else {
+                                *status = DaemonStatus::Error;
+                                event_manager
+                                    .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+                            }
                         }
                     }
                 }
@@ -804,6 +1096,10 @@ impl ProxyManager {
                 .await;
 
             tracing::debug!("Background task for core PID {} finished", child_pid);
+
+            if trigger_reconnect_on_exit {
+                pm_for_exit.trigger_reconnect("core_exited").await;
+            }
         });
 
         Ok(())
@@ -817,6 +1113,9 @@ impl ProxyManager {
 
     /// Выполняет корректную остановку процесса ядра и снимает Kill Switch с указанной причиной.
     pub async fn stop_proxy_with_reason(&self, reason: ReleaseReason) -> anyhow::Result<()> {
+        self.stop_reconnect_loop().await;
+        self.stop_health_check().await;
+
         let pid_opt = {
             let guard = self.child_pid.lock().await;
             *guard
@@ -832,6 +1131,8 @@ impl ProxyManager {
                 }
                 let mut status = self.status.lock().await;
                 *status = DaemonStatus::Disconnected;
+                self.event_manager
+                    .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Disconnected));
                 return Ok(());
             }
         };

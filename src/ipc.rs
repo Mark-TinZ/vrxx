@@ -168,6 +168,23 @@ impl DaemonClient {
         Ok(res)
     }
 
+    /// Отправляет команду на повторный запуск последнего профиля (из состояния `Blocked`).
+    pub async fn retry_proxy(&self) -> anyhow::Result<String> {
+        let resp = self
+            .client
+            .post(format!("{}/api/proxy/retry", self.base_url))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let err_text = resp
+                .text()
+                .await
+                .unwrap_or_else(|_| "Daemon error".to_string());
+            anyhow::bail!("{err_text}");
+        }
+        Ok(resp.text().await?)
+    }
+
     /// Запрашивает текущее состояние системного Kill Switch у демона.
     pub async fn killswitch_state(&self) -> anyhow::Result<KillSwitchState> {
         let res = self

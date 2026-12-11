@@ -70,6 +70,7 @@ flowchart TD
 - **Компоненты демона:**
   - **ProxyManager**: управляет жизненным циклом процесса Sing-box (запуск `sing-box run -c stdin`, остановка, мониторинг падений) и интеграцией с Kill Switch.
   - **KillSwitch (`killswitch.rs`)**: системный Kill Switch на `nftables` (таблица `inet vrxx_killswitch`), блокирующий трафик вне `vrxx-tun` и поддерживающий персистентный флаг `/var/lib/vrxx/killswitch.armed`.
+  - **Supervisor (`supervisor.rs`)**: экспоненциальный backoff с jitter для автопереподключения, сквозной health-check через туннель и мониторинг `PrepareForSleep` в демоне.
   - **Network (`network.rs`)**: процедуры самовосстановления (`self_heal` — очистка сиротских интерфейсов `vrxx-tun`, старых правил маршрутизации `table 100` и `table 2022` и сброс системного прокси GNOME при отключении).
   - **EventManager**: кольцевой буфер и широковещательный канал для трансляции логов и событий в реальном времени.
 

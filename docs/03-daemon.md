@@ -96,6 +96,11 @@ WantedBy=multi-user.target
 - При неожиданном падении ядра блокировка **не снимается**. При штатном `stop_proxy` или `systemctl stop vrxx-daemon` блокировка снимается.
 - Эндпоинты: `GET /api/killswitch` (состояние и счётчик дропнутых пакетов) и `POST /api/killswitch/release`.
 
+### Supervisor и автопереподключение (`src/daemon/supervisor.rs`):
+- При неожиданном завершении ядра или 2 подряд неудачных сквозных health-check (`check_tunnel_health` через `socks5h://127.0.0.1:<port>`) демон переходит в `DaemonStatus::Reconnecting` с экспоненциальным backoff (`1 → 2 → 4 → 8 → 16 → 30 с`, ±20% jitter), сохраняя Kill Switch активным на время переподключения.
+- После исчерпания попыток при активном Kill Switch демон переходит в `DaemonStatus::Blocked` (ручной повтор — `POST /api/proxy/retry`, снятие блокировки — `POST /api/killswitch/release`).
+- Демон отслеживает пробуждение системы по D-Bus (`org.freedesktop.login1.Manager.PrepareForSleep`) и запускает немедленную проверку туннеля.
+
 ### Что делать, если пропала сеть (аварийное снятие блокировки):
 1. Выполнить в терминале: `sudo vrxx --release-killswitch` (работает даже при остановленном демоне).
 2. Либо остановить службу: `sudo systemctl stop vrxx-daemon` (при штатной остановке демон сам удаляет таблицу `inet vrxx_killswitch`).

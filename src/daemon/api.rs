@@ -17,6 +17,7 @@
 //! - `GET /api/is_running`: булевый статус активности процесса ядра
 //! - `POST /api/proxy/start`: запуск ядра sing-box с конфигурацией
 //! - `POST /api/proxy/stop`: остановка ядра
+//! - `POST /api/proxy/retry`: повторный запуск последнего профиля из `Blocked`/`Error`
 //! - `GET /api/killswitch`: состояние системного Kill Switch
 //! - `POST /api/killswitch/release`: аварийное снятие блокировки Kill Switch
 //! - `GET /api/history`: история последних сообщений лога
@@ -120,6 +121,27 @@ async fn stop_proxy_handler(
                 Json(serde_json::json!({
                     "error": err_msg
                 })),
+            ))
+        }
+    }
+}
+
+/// Повторно запускает последний профиль (используется из состояния `Blocked`).
+async fn retry_proxy_handler(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    tracing::info!("REST API POST /api/proxy/retry: retrying proxy");
+    match state.proxy_manager.retry_proxy().await {
+        Ok(_) => Ok(Json(serde_json::json!({
+            "status": "started",
+            "message": "Proxy retry started successfully"
+        }))),
+        Err(e) => {
+            let err_msg = format!("Failed to retry proxy: {e}");
+            tracing::error!("REST API POST /api/proxy/retry failed: {}", err_msg);
+            Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err_msg })),
             ))
         }
     }
@@ -233,6 +255,7 @@ pub fn create_router(state: Arc<ApiState>) -> Router {
         .route("/api/is_running", get(is_running))
         .route("/api/proxy/start", post(start_proxy_handler))
         .route("/api/proxy/stop", post(stop_proxy_handler))
+        .route("/api/proxy/retry", post(retry_proxy_handler))
         .route("/api/killswitch", get(get_killswitch_handler))
         .route("/api/killswitch/release", post(release_killswitch_handler))
         .route("/api/history", get(get_history))

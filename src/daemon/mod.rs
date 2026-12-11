@@ -146,9 +146,19 @@ pub async fn run_with_manager(event_manager: Arc<events::EventManager>) -> anyho
         }
     };
 
+    let pm_for_sleep = proxy_manager.clone();
+    let sleep_monitor = supervisor::spawn_sleep_monitor(move || {
+        let pm = pm_for_sleep.clone();
+        async move {
+            pm.handle_system_resume().await;
+        }
+    });
+
     axum::serve(listener, make_service)
         .with_graceful_shutdown(shutdown_signal)
         .await?;
+
+    sleep_monitor.abort();
 
     if let Err(e) = proxy_manager
         .stop_proxy_with_reason(crate::protocol::ReleaseReason::ServiceStop)
