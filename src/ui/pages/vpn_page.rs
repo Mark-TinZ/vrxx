@@ -1402,27 +1402,164 @@ impl VrxxVpnPage {
         }
     }
 
-    /// Инициирует замер задержки (ping) для всех сохраненных профилей в списке.
+    /// Преобразует результат замера задержки в локализованную строку и логирует детали ошибки.
+    fn format_ping_result(res: crate::services::ping::PingResult, key_label: &str) -> String {
+        match res {
+            crate::services::ping::PingResult::Success(ms) => format!("{ms} ms"),
+            crate::services::ping::PingResult::Timeout => gettext("timeout"),
+            crate::services::ping::PingResult::Error(e) => {
+                tracing::debug!(
+                    target: "vrxx::ping",
+                    key = %key_label,
+                    error = %e,
+                    "Ping finished with error"
+                );
+                let e_lower = e.to_lowercase();
+                if e_lower.contains("handshake") || e_lower.contains("auth") {
+                    gettext("auth error")
+                } else {
+                    gettext("error")
+                }
+            }
+        }
+    }
+
+    /// Инициирует замер задержки (ping) для всех сохраненных профилей в списке с ограничением конкурентности.
     pub fn ping_all(&self) {
+        let mut batch: Vec<(String, bool)> = Vec::new();
         if let Some(model) = self.imp().model.borrow().as_ref() {
             let n = model.n_items();
             if n == 0 {
                 return;
             }
-            tracing::info!(target: "vrxx::ping", total_keys = n, "Initiating ping for all VPN profiles");
             for i in 0..n {
                 if let Some(item) = model
                     .item(i)
                     .and_then(|obj| obj.downcast::<VpnKeyObject>().ok())
                 {
                     if !item.is_loading() {
+                        if item.location().is_empty() || item.location() == "Unknown" {
+                            self.resolve_location_for_key(&item);
+                        }
                         item.set_ping(gettext("pinging..."));
                         item.set_is_loading(true);
-                        self.trigger_ping_key(&item);
+                        batch.push((item.url(), item.is_active()));
                     }
                 }
             }
         }
+
+        if batch.is_empty() {
+            return;
+        }
+
+        tracing::info!(
+            target: "vrxx::ping",
+            total_keys = batch.len(),
+            "Initiating batched ping for all VPN profiles"
+        );
+
+        let (sender, receiver) =
+            async_channel::unbounded::<(String, crate::services::ping::PingResult)>();
+        let is_connected = self.imp().is_connected.get();
+        let page_weak = self.downgrade();
+
+        glib::spawn_future_local(async move {
+            while let Ok((raw_url, res)) = receiver.recv().await {
+                if let Some(page) = page_weak.upgrade() {
+                    if let Some(model) = page.imp().model.borrow().as_ref() {
+                        for i in 0..model.n_items() {
+                            if let Some(item) = model
+                                .item(i)
+                                .and_then(|obj| obj.downcast::<VpnKeyObject>().ok())
+                            {
+                                if item.url() == raw_url {
+                                    item.set_is_loading(false);
+                                    let ping_val = Self::format_ping_result(res, &item.name());
+                                    item.set_ping(ping_val);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(page) = page_weak.upgrade() {
+                page.save_current_keys();
+                if let Some(w) = page.root().and_downcast::<crate::window::VrxxWindow>() {
+                    w.update_active_connection_widget();
+                }
+            }
+        });
+
+        std::thread::spawn(move || {
+            use futures_util::stream::{self, StreamExt};
+
+            let settings = crate::settings::SettingsManager::new().load();
+            let algorithm = crate::services::ping::PingAlgorithm::parse(&settings.ping_algorithm);
+            let target_url = settings.ping_target_url;
+            let socks_port = settings.socks_port;
+            let disable_ipv6 = settings.disable_ipv6;
+            let enable_fragment = settings.enable_fragment;
+
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            else {
+                for (raw_url, _) in batch {
+                    let _ =
+                        sender.send_blocking((raw_url, crate::services::ping::PingResult::Timeout));
+                }
+                return;
+            };
+
+            rt.block_on(async move {
+                stream::iter(batch)
+                    .map(|(raw_url, is_key_active)| {
+                        let sender = sender.clone();
+                        let target_url = target_url.clone();
+                        tokio::spawn(async move {
+                            let parsed = crate::domain::key_parser::parse_vpn_key(&raw_url)
+                                .unwrap_or_default();
+                            let res = if parsed.validate().is_err() {
+                                crate::services::ping::PingResult::Error(
+                                    "Невалидный ключ".to_string(),
+                                )
+                            } else {
+                                let target = crate::services::ping::PingTarget {
+                                    id: parsed.name.clone(),
+                                    host: parsed.host.clone(),
+                                    port: if parsed.port == 0 { 443 } else { parsed.port },
+                                    raw_url: raw_url.clone(),
+                                };
+                                let proxy_url = if is_connected && is_key_active {
+                                    Some(format!("socks5://127.0.0.1:{socks_port}"))
+                                } else {
+                                    None
+                                };
+                                let options = crate::services::ping::PingOptions {
+                                    algorithm,
+                                    target_url,
+                                    timeout: std::time::Duration::from_secs(8),
+                                    proxy_url,
+                                    concurrency_limit: 5,
+                                    disable_ipv6,
+                                    enable_fragment,
+                                };
+                                crate::services::ping::ping_target(&target, &options).await
+                            };
+                            let _ = sender.send((raw_url, res)).await;
+                        })
+                    })
+                    .buffer_unordered(5)
+                    .for_each(|_| async {})
+                    .await;
+            });
+        });
     }
 
     /// Инициирует замер задержки для выбранного или первого активного профиля.
@@ -1517,18 +1654,7 @@ impl VrxxVpnPage {
         glib::spawn_future_local(async move {
             if let Ok(res) = receiver.recv().await {
                 item_ui.set_is_loading(false);
-                let ping_val = match res {
-                    crate::services::ping::PingResult::Success(ms) => format!("{ms} ms"),
-                    crate::services::ping::PingResult::Timeout => gettext("timeout"),
-                    crate::services::ping::PingResult::Error(e) => {
-                        let e_lower = e.to_lowercase();
-                        if e_lower.contains("handshake") || e_lower.contains("auth") {
-                            gettext("auth error")
-                        } else {
-                            gettext("error")
-                        }
-                    }
-                };
+                let ping_val = Self::format_ping_result(res, &item_ui.name());
                 item_ui.set_ping(ping_val);
 
                 if let Some(page) = page_weak_ping.upgrade() {
