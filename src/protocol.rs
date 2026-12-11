@@ -249,6 +249,12 @@ impl From<&str> for DomainStrategy {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RoutingMode {
+    /// Полная защита: весь трафик и DNS идут через туннель (без странового split tunneling)
+    Full,
+    /// Умная маршрутизация: выбранные страны идут напрямую через быстрые SRS и шифрованный DoH
+    Smart,
+    /// Совместимость: split tunneling + системный `local-dns` для прямых доменов
+    Compat,
     #[default]
     Bypass,
     Proxy,
@@ -257,6 +263,9 @@ pub enum RoutingMode {
 impl RoutingMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Full => "full",
+            Self::Smart => "smart",
+            Self::Compat => "compat",
             Self::Bypass => "bypass",
             Self::Proxy => "proxy",
         }
@@ -265,9 +274,51 @@ impl RoutingMode {
 
 impl From<&str> for RoutingMode {
     fn from(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
+        match s.trim().to_lowercase().as_str() {
+            "full" => Self::Full,
+            "smart" => Self::Smart,
+            "compat" => Self::Compat,
             "proxy" => Self::Proxy,
             _ => Self::Bypass,
+        }
+    }
+}
+
+/// Пресет шифрованного DNS для прямых доменов в режиме умной маршрутизации.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectDnsPreset {
+    #[default]
+    Cloudflare,
+    Google,
+    Quad9,
+    Adguard,
+    Yandex,
+    System,
+}
+
+impl DirectDnsPreset {
+    pub fn doh_server_ip(&self) -> Option<&'static str> {
+        match self {
+            Self::Cloudflare => Some("1.1.1.1"),
+            Self::Google => Some("8.8.8.8"),
+            Self::Quad9 => Some("9.9.9.9"),
+            Self::Adguard => Some("94.140.14.14"),
+            Self::Yandex => Some("77.88.8.8"),
+            Self::System => None,
+        }
+    }
+}
+
+impl From<&str> for DirectDnsPreset {
+    fn from(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "google" => Self::Google,
+            "quad9" => Self::Quad9,
+            "adguard" => Self::Adguard,
+            "yandex" => Self::Yandex,
+            "system" | "local" => Self::System,
+            _ => Self::Cloudflare,
         }
     }
 }
@@ -418,6 +469,10 @@ pub struct DaemonConfigOptions {
     #[serde(default)]
     pub route_antifilter: bool,
     #[serde(default)]
+    pub direct_countries: Vec<String>,
+    #[serde(default)]
+    pub direct_dns: DirectDnsPreset,
+    #[serde(default)]
     pub routing_rules: Vec<RoutingRule>,
     #[serde(default)]
     pub log_level: LogLevel,
@@ -457,6 +512,8 @@ impl Default for DaemonConfigOptions {
             route_ir_sites: false,
             route_ir_ips: false,
             route_antifilter: false,
+            direct_countries: Vec::new(),
+            direct_dns: DirectDnsPreset::Cloudflare,
             routing_rules: Vec::new(),
             log_level: LogLevel::Info,
         }
@@ -549,6 +606,8 @@ impl From<&AppSettings> for DaemonConfigOptions {
             route_ir_sites: s.route_ir_sites,
             route_ir_ips: s.route_ir_ips,
             route_antifilter: s.route_antifilter,
+            direct_countries: s.direct_countries.clone(),
+            direct_dns: DirectDnsPreset::from(s.direct_dns.as_str()),
             routing_rules: s.routing_rules.clone(),
             log_level: LogLevel::from(s.log_level.as_str()),
         }

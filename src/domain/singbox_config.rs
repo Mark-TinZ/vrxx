@@ -24,6 +24,91 @@ use crate::settings::AppSettings;
 use serde_json::json;
 use std::str::FromStr;
 
+/// Описание SRS rule-sets для страны в режиме умной маршрутизации.
+#[derive(Debug, Clone, Copy)]
+pub struct CountrySrsSpec {
+    pub code: &'static str,
+    pub geosite_tag: &'static str,
+    pub geosite_file: &'static str,
+    pub geosite_url: &'static str,
+    pub geoip_tag: &'static str,
+    pub geoip_file: &'static str,
+    pub geoip_url: &'static str,
+}
+
+/// Поддерживаемые страны для быстрой SRS-маршрутизации.
+pub const SUPPORTED_COUNTRIES: &[CountrySrsSpec] = &[
+    CountrySrsSpec {
+        code: "ru",
+        geosite_tag: "geosite-ru",
+        geosite_file: "geosite-ru.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ru.srs",
+        geoip_tag: "geoip-ru",
+        geoip_file: "geoip-ru.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ru.srs",
+    },
+    CountrySrsSpec {
+        code: "cn",
+        geosite_tag: "geosite-cn",
+        geosite_file: "geosite-cn.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs",
+        geoip_tag: "geoip-cn",
+        geoip_file: "geoip-cn.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
+    },
+    CountrySrsSpec {
+        code: "ir",
+        geosite_tag: "geosite-ir",
+        geosite_file: "geosite-ir.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ir.srs",
+        geoip_tag: "geoip-ir",
+        geoip_file: "geoip-ir.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ir.srs",
+    },
+    CountrySrsSpec {
+        code: "by",
+        geosite_tag: "geosite-by",
+        geosite_file: "geosite-by.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-by.srs",
+        geoip_tag: "geoip-by",
+        geoip_file: "geoip-by.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/by.srs",
+    },
+    CountrySrsSpec {
+        code: "kz",
+        geosite_tag: "geosite-kz",
+        geosite_file: "geosite-kz.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-kz.srs",
+        geoip_tag: "geoip-kz",
+        geoip_file: "geoip-kz.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/kz.srs",
+    },
+    CountrySrsSpec {
+        code: "tr",
+        geosite_tag: "geosite-tr",
+        geosite_file: "geosite-tr.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-tr.srs",
+        geoip_tag: "geoip-tr",
+        geoip_file: "geoip-tr.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/tr.srs",
+    },
+    CountrySrsSpec {
+        code: "ua",
+        geosite_tag: "geosite-ua",
+        geosite_file: "geosite-ua.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ua.srs",
+        geoip_tag: "geoip-ua",
+        geoip_file: "geoip-ua.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ua.srs",
+    },
+];
+
+/// Возвращает SRS-спецификацию для ISO-3166 кода страны (регистронезависимо).
+pub fn lookup_country_srs(code: &str) -> Option<&'static CountrySrsSpec> {
+    let norm = code.trim().to_ascii_lowercase();
+    SUPPORTED_COUNTRIES.iter().find(|c| c.code == norm)
+}
+
 /// Стандартные порты STUN/TURN, используемые браузерами для WebRTC ICE.
 pub const STUN_TURN_PORTS: &[u16] = &[
     3478, 5349, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309,
@@ -630,82 +715,73 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         "outbound": "proxy"
     }));
 
-    // Региональные правила маршрутизации (RU, CN, IR, Antifilter)
-    if settings.enable_routing {
-        // Сайты РФ (category-ru)
-        if settings.route_ru_sites {
-            add_rule_set(
-                "geosite-ru",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ru.srs",
-                "geosite-ru.srs",
-            );
+    let is_full_protection = settings.routing_mode == RoutingMode::Full;
+    let mut direct_geosite_tags: Vec<String> = Vec::new();
+    let mut direct_geoip_tags: Vec<String> = Vec::new();
+
+    // Региональные правила маршрутизации (RU, CN, IR и др. выбранные страны через SRS)
+    if !is_full_protection && settings.enable_routing {
+        let mut country_specs_for_sites: Vec<&'static CountrySrsSpec> = Vec::new();
+        let mut country_specs_for_ips: Vec<&'static CountrySrsSpec> = Vec::new();
+
+        for code in &settings.direct_countries {
+            if let Some(spec) = lookup_country_srs(code) {
+                if !country_specs_for_sites.iter().any(|s| s.code == spec.code) {
+                    country_specs_for_sites.push(spec);
+                }
+                if !country_specs_for_ips.iter().any(|s| s.code == spec.code) {
+                    country_specs_for_ips.push(spec);
+                }
+            }
+        }
+
+        let mut add_legacy_site = |flag: bool, code: &str| {
+            if flag {
+                if let Some(spec) = lookup_country_srs(code) {
+                    if !country_specs_for_sites.iter().any(|s| s.code == spec.code) {
+                        country_specs_for_sites.push(spec);
+                    }
+                }
+            }
+        };
+        add_legacy_site(settings.route_ru_sites, "ru");
+        add_legacy_site(settings.route_cn_sites, "cn");
+        add_legacy_site(settings.route_ir_sites, "ir");
+
+        let mut add_legacy_ip = |flag: bool, code: &str| {
+            if flag {
+                if let Some(spec) = lookup_country_srs(code) {
+                    if !country_specs_for_ips.iter().any(|s| s.code == spec.code) {
+                        country_specs_for_ips.push(spec);
+                    }
+                }
+            }
+        };
+        add_legacy_ip(settings.route_ru_ips, "ru");
+        add_legacy_ip(settings.route_cn_ips, "cn");
+        add_legacy_ip(settings.route_ir_ips, "ir");
+
+        for spec in country_specs_for_sites {
+            add_rule_set(spec.geosite_tag, spec.geosite_url, spec.geosite_file);
+            direct_geosite_tags.push(spec.geosite_tag.to_string());
+        }
+        for spec in country_specs_for_ips {
+            add_rule_set(spec.geoip_tag, spec.geoip_url, spec.geoip_file);
+            direct_geoip_tags.push(spec.geoip_tag.to_string());
+        }
+
+        // Один батч-правило для всех доменных SRS прямых стран
+        if !direct_geosite_tags.is_empty() {
             rules.push(json!({
-                "rule_set": ["geosite-ru"],
+                "rule_set": direct_geosite_tags,
                 "outbound": "direct"
             }));
         }
 
-        // IP РФ (ru)
-        if settings.route_ru_ips {
-            add_rule_set(
-                "geoip-ru",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ru.srs",
-                "geoip-ru.srs",
-            );
+        // Один батч-правило для всех IP SRS прямых стран
+        if !direct_geoip_tags.is_empty() {
             rules.push(json!({
-                "rule_set": ["geoip-ru"],
-                "outbound": "direct"
-            }));
-        }
-
-        // Сайты Китая (cn)
-        if settings.route_cn_sites {
-            add_rule_set(
-                "geosite-cn",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs",
-                "geosite-cn.srs",
-            );
-            rules.push(json!({
-                "rule_set": ["geosite-cn"],
-                "outbound": "direct"
-            }));
-        }
-
-        // IP Китая (cn)
-        if settings.route_cn_ips {
-            add_rule_set(
-                "geoip-cn",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
-                "geoip-cn.srs",
-            );
-            rules.push(json!({
-                "rule_set": ["geoip-cn"],
-                "outbound": "direct"
-            }));
-        }
-
-        // Сайты Ирана (category-ir)
-        if settings.route_ir_sites {
-            add_rule_set(
-                "geosite-ir",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ir.srs",
-                "geosite-ir.srs",
-            );
-            rules.push(json!({
-                "rule_set": ["geosite-ir"],
-                "outbound": "direct"
-            }));
-        }
-
-        // IP Ирана (ir)
-        if settings.route_ir_ips {
-            add_rule_set(
-                "geoip-ir",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ir.srs",
-                "geoip-ir.srs",
-            );
-            rules.push(json!({
-                "rule_set": ["geoip-ir"],
+                "rule_set": direct_geoip_tags,
                 "outbound": "direct"
             }));
         }
@@ -785,8 +861,8 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }
     }
 
-    // Локальная сеть
-    if settings.bypass_lan {
+    // Локальная сеть (в режиме Full отключаем bypass_lan для исключения утечек в публичных сетях)
+    if !is_full_protection && settings.bypass_lan {
         add_rule_set(
             "geoip-private",
             "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs",
@@ -820,10 +896,10 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }
     }
 
-    let default_outbound = if settings.routing_mode == RoutingMode::Bypass {
-        "proxy"
-    } else {
+    let default_outbound = if settings.routing_mode == RoutingMode::Proxy {
         "direct"
+    } else {
+        "proxy"
     };
 
     let mut route_obj = json!({
@@ -881,14 +957,6 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         "server": if settings.enable_fake_dns { "fake-dns" } else { "remote-dns" }
     }));
 
-    // Сайты РФ резолвим через local-dns
-    if settings.route_ru_sites {
-        dns_rules.push(json!({
-            "rule_set": ["geosite-ru"],
-            "server": "local-dns"
-        }));
-    }
-
     let mut dns_servers = vec![
         json!({
             "tag": "remote-dns",
@@ -901,6 +969,33 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
             "type": "local"
         }),
     ];
+
+    let direct_doh_ip = if settings.routing_mode == RoutingMode::Compat {
+        None
+    } else {
+        settings.direct_dns.doh_server_ip()
+    };
+
+    let direct_dns_tag = if let Some(ip) = direct_doh_ip {
+        dns_servers.push(json!({
+            "tag": "direct-dns",
+            "type": "https",
+            "server": ip,
+            "detour": "direct"
+        }));
+        "direct-dns"
+    } else {
+        "local-dns"
+    };
+
+    // Прямые домены выбранных стран резолвим через шифрованный DoH (direct-dns) в Smart/Bypass,
+    // или через local-dns в Compat; в режиме Full — всё через remote-dns/fake-dns.
+    if !is_full_protection && !direct_geosite_tags.is_empty() {
+        dns_rules.push(json!({
+            "rule_set": direct_geosite_tags,
+            "server": direct_dns_tag
+        }));
+    }
 
     if settings.enable_fake_dns {
         dns_servers.push(json!({
@@ -1673,5 +1768,106 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r["action"] == "reject" && r["port"] == json!(STUN_TURN_PORTS)));
+    }
+
+    #[test]
+    fn test_full_protection_mode_has_no_country_split_or_lan_bypass() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{DaemonConfigOptions, RoutingMode};
+
+        let key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#FullTest")
+                .unwrap();
+        let opts = DaemonConfigOptions {
+            routing_mode: RoutingMode::Full,
+            bypass_lan: true,
+            route_ru_sites: true,
+            direct_countries: vec!["ru".to_string(), "cn".to_string()],
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts)).unwrap();
+        assert_eq!(val["route"]["final"], "proxy");
+
+        let route_rules = val["route"]["rules"].as_array().unwrap();
+        assert!(!route_rules
+            .iter()
+            .any(|r| r.get("rule_set").is_some_and(|rs| {
+                let s = rs.to_string();
+                s.contains("geosite-ru") || s.contains("geoip-private")
+            })));
+
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        assert!(!dns_rules.iter().any(|r| r
+            .get("rule_set")
+            .is_some_and(|rs| rs.to_string().contains("geosite-ru"))));
+    }
+
+    #[test]
+    fn test_smart_mode_batches_multi_country_srs_and_uses_encrypted_direct_dns() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{DaemonConfigOptions, DirectDnsPreset, RoutingMode};
+
+        let key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#SmartTest")
+                .unwrap();
+        let opts = DaemonConfigOptions {
+            routing_mode: RoutingMode::Smart,
+            direct_countries: vec!["ru".to_string(), "cn".to_string(), "ir".to_string()],
+            direct_dns: DirectDnsPreset::Quad9,
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts)).unwrap();
+        assert_eq!(val["route"]["final"], "proxy");
+
+        let route_rules = val["route"]["rules"].as_array().unwrap();
+        let batch_sites = route_rules.iter().find(|r| {
+            r["outbound"] == "direct"
+                && r["rule_set"] == json!(["geosite-ru", "geosite-cn", "geosite-ir"])
+        });
+        assert!(
+            batch_sites.is_some(),
+            "Ожидалось объединённое правило geosite для стран"
+        );
+
+        let dns_servers = val["dns"]["servers"].as_array().unwrap();
+        assert!(dns_servers.iter().any(|s| {
+            s["tag"] == "direct-dns"
+                && s["type"] == "https"
+                && s["server"] == "9.9.9.9"
+                && s["detour"] == "direct"
+        }));
+
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules.iter().any(|r| {
+            r["server"] == "direct-dns"
+                && r["rule_set"] == json!(["geosite-ru", "geosite-cn", "geosite-ir"])
+        }));
+    }
+
+    #[test]
+    fn test_compat_mode_uses_local_dns_for_direct_countries() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{DaemonConfigOptions, DirectDnsPreset, RoutingMode};
+
+        let key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#CompatTest")
+                .unwrap();
+        let opts = DaemonConfigOptions {
+            routing_mode: RoutingMode::Compat,
+            direct_countries: vec!["ru".to_string()],
+            direct_dns: DirectDnsPreset::Cloudflare,
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts)).unwrap();
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules
+            .iter()
+            .any(|r| r["server"] == "local-dns" && r["rule_set"] == json!(["geosite-ru"])));
     }
 }

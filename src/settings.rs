@@ -303,6 +303,12 @@ pub struct AppSettings {
     /// Политика блокировки STUN/TURN для защиты от WebRTC-утечек ("auto" | "on" | "off")
     #[serde(default = "default_block_stun")]
     pub block_stun: String,
+    /// Список кодов стран (ISO-3166), направляемых напрямую в режиме умной маршрутизации
+    #[serde(default)]
+    pub direct_countries: Vec<String>,
+    /// Пресет шифрованного DNS для прямых доменов ("cloudflare", "google", "quad9", "adguard", "yandex", "system")
+    #[serde(default = "default_direct_dns")]
+    pub direct_dns: String,
     /// Список пользовательских правил маршрутизации
     #[serde(default)]
     pub routing_rules: Vec<RoutingRule>,
@@ -315,6 +321,9 @@ pub struct AppSettings {
 }
 
 // Функции значений по умолчанию для serde
+fn default_direct_dns() -> String {
+    "cloudflare".to_string()
+}
 fn default_legacy_settings_version() -> u32 {
     1
 }
@@ -504,6 +513,8 @@ impl AppSettings {
             health_check_urls: default_health_check_urls(),
             ipv6_mode: default_ipv6_mode(),
             block_stun: default_block_stun(),
+            direct_countries: Vec::new(),
+            direct_dns: default_direct_dns(),
             groups: Vec::new(),
             subscriptions: Vec::new(),
         }
@@ -669,6 +680,17 @@ impl SettingsManager {
             } else {
                 "tunnel".to_string()
             };
+            if settings.direct_countries.is_empty() {
+                if settings.route_ru || settings.route_ru_sites || settings.route_ru_ips {
+                    settings.direct_countries.push("ru".to_string());
+                }
+                if settings.route_cn || settings.route_cn_sites || settings.route_cn_ips {
+                    settings.direct_countries.push("cn".to_string());
+                }
+                if settings.route_ir || settings.route_ir_sites || settings.route_ir_ips {
+                    settings.direct_countries.push("ir".to_string());
+                }
+            }
             settings.settings_version = CURRENT_SETTINGS_VERSION;
         }
     }
