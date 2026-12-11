@@ -89,7 +89,7 @@ WantedBy=multi-user.target
 
 ### TUN-режим (`src/daemon/network.rs` & `sing-box`):
 - Управление интерфейсом `vrxx-tun`, назначение IP-адресов (`172.19.0.1/30` IPv4, `fdfe:dcba:9876::1/126` IPv6), маршрутизация (`auto_route: true, strict_route: true`) и перехват DNS (`hijack-dns`) выполняются нативно ядром `sing-box`.
-- Демон (`network::self_heal` и `ProxyManager::stop_proxy`) очищает возможные сиротские интерфейсы `vrxx-tun`, устаревшие правила `ip rule table 100` и сбрасывает `org.gnome.system.proxy` при старте и после остановки ядра.
+- Демон (`network::self_heal` и `ProxyManager::stop_proxy`) очищает возможные сиротские интерфейсы `vrxx-tun`, устаревшие правила `ip rule table 100` и `table 2022` (sing-box 1.13+) и сбрасывает `org.gnome.system.proxy` при старте и после остановки ядра.
 
 ## 5. Стандарты реализации и CONTRIBUTING
 

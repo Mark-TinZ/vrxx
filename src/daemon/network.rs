@@ -13,7 +13,7 @@
 //!
 //! Модуль отвечает за процедуры самовосстановления (Self-Healing) при старте демона:
 //! - Удаление зависших сиротских интерфейсов `vrxx-tun`
-//! - Очистку устаревших правил `ip rule table 100`
+//! - Очистку устаревших правил `ip rule table 100` и `table 2022` (sing-box 1.13+)
 //! - Сброс системных настроек GNOME proxy в `none` при аварийном завершении
 
 use anyhow::Result;
@@ -21,7 +21,7 @@ use anyhow::Result;
 /// Функция самовосстановления сети (Self-Healing).
 /// Выполняется при старте демона `vrxx-daemon`:
 /// 1. Удаление подвисших/сиротских интерфейсов `vrxx-tun`.
-/// 2. Очистка подвисших правил таблицы маршрутизации (`ip rule del table 100`).
+/// 2. Очистка подвисших правил таблицы маршрутизации (`ip rule del table 100` и `2022`).
 /// 3. Сброс `org.gnome.system.proxy mode` на `"none"`, если прокси не подключен.
 pub async fn self_heal() -> Result<()> {
     tracing::info!("Running network self-healing procedures...");
@@ -43,30 +43,32 @@ pub async fn self_heal() -> Result<()> {
         }
     }
 
-    // 2. Очистка зависших правил таблицы маршрутизации (ip rule del table 100)
+    // 2. Очистка зависших правил таблиц маршрутизации (100 — наследие, 2022 — sing-box 1.13+)
     let mut cleaned_rules = 0;
-    loop {
-        let status = tokio::process::Command::new("ip")
-            .args(["rule", "del", "table", "100"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
+    for table in ["100", "2022"] {
+        loop {
+            let status = tokio::process::Command::new("ip")
+                .args(["rule", "del", "table", table])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
 
-        match status {
-            Ok(st) if st.success() => {
-                cleaned_rules += 1;
+            match status {
+                Ok(st) if st.success() => {
+                    cleaned_rules += 1;
+                }
+                _ => break,
             }
-            _ => break,
         }
     }
     if cleaned_rules > 0 {
         tracing::info!(
-            "Self-Healing: Removed {} stale routing table 100 rules.",
+            "Self-Healing: Removed {} stale routing table (100/2022) rules.",
             cleaned_rules
         );
     } else {
-        tracing::debug!("Self-Healing: No stale routing table 100 rules found.");
+        tracing::debug!("Self-Healing: No stale routing table (100/2022) rules found.");
     }
 
     // 3. Проверка org.gnome.system.proxy mode. Если демон не подключен, сброс режима на "none".
