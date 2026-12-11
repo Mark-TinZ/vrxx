@@ -20,6 +20,7 @@
 //! - `POST /api/proxy/retry`: повторный запуск последнего профиля из `Blocked`/`Error`
 //! - `GET /api/killswitch`: состояние системного Kill Switch
 //! - `POST /api/killswitch/release`: аварийное снятие блокировки Kill Switch
+//! - `GET /api/protection`: результат самопроверки защиты туннеля
 //! - `GET /api/history`: история последних сообщений лога
 //! - `GET /api/events`: SSE-поток событий в реальном времени
 
@@ -40,7 +41,9 @@ use tokio_stream::StreamExt as _;
 
 use super::core::ProxyManager;
 use super::events::EventManager;
-use crate::protocol::{DaemonStatus, KillSwitchState, ReleaseReason, StartProxyRequest};
+use crate::protocol::{
+    DaemonStatus, KillSwitchState, ProtectionStatus, ReleaseReason, StartProxyRequest,
+};
 
 /// Состояние API демона, разделяемое между всеми обработчиками запросов.
 pub struct ApiState {
@@ -179,6 +182,13 @@ async fn release_killswitch_handler(
     }
 }
 
+/// Возвращает результат самопроверки защиты туннеля.
+async fn get_protection_handler(State(state): State<Arc<ApiState>>) -> Json<ProtectionStatus> {
+    let prot = state.proxy_manager.get_protection_status().await;
+    tracing::debug!("REST API GET /api/protection: {:?}", prot);
+    Json(prot)
+}
+
 /// Возвращает историю последних логов из кольцевого буфера.
 async fn get_history(State(state): State<Arc<ApiState>>) -> Json<Vec<super::events::DaemonEvent>> {
     tracing::debug!("REST API GET /api/history");
@@ -258,6 +268,7 @@ pub fn create_router(state: Arc<ApiState>) -> Router {
         .route("/api/proxy/retry", post(retry_proxy_handler))
         .route("/api/killswitch", get(get_killswitch_handler))
         .route("/api/killswitch/release", post(release_killswitch_handler))
+        .route("/api/protection", get(get_protection_handler))
         .route("/api/history", get(get_history))
         .route("/api/events", get(events_handler))
         .layer(middleware::from_fn(auth_middleware))

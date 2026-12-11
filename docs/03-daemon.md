@@ -94,7 +94,7 @@ WantedBy=multi-user.target
 ### Kill Switch (`src/daemon/killswitch.rs`):
 - Использует отдельную таблицу `inet vrxx_killswitch` с приоритетом `-100` (`policy drop`), пропуская только `lo`, `vrxx-tun`, трафик ядра с `fwmark 0x255` (`route.default_mark`), IP сервера и (опционально) DHCP/LAN.
 - При неожиданном падении ядра блокировка **не снимается**. При штатном `stop_proxy` или `systemctl stop vrxx-daemon` блокировка снимается.
-- Эндпоинты: `GET /api/killswitch` (состояние и счётчик дропнутых пакетов) и `POST /api/killswitch/release`.
+- Эндпоинты: `GET /api/killswitch` (состояние и счётчик дропнутых пакетов), `POST /api/killswitch/release`, `GET /api/protection` (самопроверка egress-локации через туннель без сохранения реального IP на диск).
 
 ### Supervisor и автопереподключение (`src/daemon/supervisor.rs`):
 - При неожиданном завершении ядра или 2 подряд неудачных сквозных health-check (`check_tunnel_health` через `socks5h://127.0.0.1:<port>`) демон переходит в `DaemonStatus::Reconnecting` с экспоненциальным backoff (`1 → 2 → 4 → 8 → 16 → 30 с`, ±20% jitter), сохраняя Kill Switch активным на время переподключения.

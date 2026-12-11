@@ -22,7 +22,10 @@ use super::events::{DaemonEvent, EventManager, LogSource};
 use super::killswitch::{KillSwitch, KillSwitchPolicy};
 use super::supervisor::{self, ReconnectTracker};
 pub use crate::protocol::StartProxyRequest;
-use crate::protocol::{CoreType, DaemonStatus, KillSwitchState, LogLevel, ReleaseReason};
+use crate::protocol::{
+    CoreType, DaemonStatus, KillSwitchState, LogLevel, ProtectionLevel, ProtectionStatus,
+    ReleaseReason,
+};
 
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
@@ -168,6 +171,7 @@ pub struct ProxyManager {
     health_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     reconnect_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     reconnect_tracker: Arc<Mutex<ReconnectTracker>>,
+    protection_status: Arc<Mutex<ProtectionStatus>>,
 }
 
 impl ProxyManager {
@@ -193,6 +197,7 @@ impl ProxyManager {
             health_handle: Arc::new(Mutex::new(None)),
             reconnect_handle: Arc::new(Mutex::new(None)),
             reconnect_tracker: Arc::new(Mutex::new(ReconnectTracker::default())),
+            protection_status: Arc::new(Mutex::new(ProtectionStatus::default())),
         }
     }
 
@@ -204,6 +209,11 @@ impl ProxyManager {
     /// Возвращает текущее состояние системного Kill Switch.
     pub async fn get_killswitch_state(&self) -> KillSwitchState {
         self.kill_switch.state().await
+    }
+
+    /// Возвращает результат самопроверки защиты туннеля.
+    pub async fn get_protection_status(&self) -> ProtectionStatus {
+        self.protection_status.lock().await.clone()
     }
 
     /// Снимает блокировку Kill Switch с указанием причины.
@@ -790,6 +800,53 @@ impl ProxyManager {
             tracker.on_connected();
         }
 
+        // Фоновая самопроверка egress-локации строго через туннель (без хранения реального IP)
+        {
+            let ks_engaged = self.kill_switch.state().await.engaged;
+            let mut prot = self.protection_status.lock().await;
+            *prot = ProtectionStatus {
+                level: ProtectionLevel::Checking,
+                egress_country: None,
+                egress_city: None,
+                kill_switch_engaged: ks_engaged,
+                tun_mode: options.tun_mode,
+            };
+        }
+        {
+            let prot_arc = self.protection_status.clone();
+            let ks_arc = self.kill_switch.clone();
+            let socks_port = options.socks_port;
+            let tun_mode = options.tun_mode;
+            tokio::spawn(async move {
+                let info = crate::services::geoip::resolve_egress_location(socks_port).await;
+                let ks_engaged = ks_arc.state().await.engaged;
+                let mut prot = prot_arc.lock().await;
+                if let Some(loc) = info {
+                    prot.level = if tun_mode {
+                        ProtectionLevel::Protected
+                    } else {
+                        ProtectionLevel::Warning
+                    };
+                    prot.egress_country = if loc.country_code.is_empty() {
+                        None
+                    } else {
+                        Some(loc.country_code)
+                    };
+                    prot.egress_city = if loc.city.is_empty() {
+                        None
+                    } else {
+                        Some(loc.city)
+                    };
+                    prot.kill_switch_engaged = ks_engaged;
+                    prot.tun_mode = tun_mode;
+                } else {
+                    prot.level = ProtectionLevel::Unverified;
+                    prot.kill_switch_engaged = ks_engaged;
+                    prot.tun_mode = tun_mode;
+                }
+            });
+        }
+
         self.stop_health_check().await;
         if options.auto_reconnect && options.health_check_interval_secs > 0 {
             let interval_secs = options.health_check_interval_secs as u64;
@@ -1200,6 +1257,11 @@ impl ProxyManager {
 
         if let Err(e) = self.kill_switch.release(reason).await {
             tracing::warn!("Failed to release kill switch after core stop: {}", e);
+        }
+
+        {
+            let mut prot = self.protection_status.lock().await;
+            *prot = ProtectionStatus::default();
         }
 
         {

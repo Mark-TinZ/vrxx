@@ -87,6 +87,33 @@ pub enum ReleaseReason {
     StartupCleanup,
 }
 
+/// Уровень защиты туннеля по результатам самопроверки.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProtectionLevel {
+    #[default]
+    Unknown,
+    Checking,
+    Protected,
+    Unverified,
+    Warning,
+}
+
+/// Результат самопроверки защиты после подключения (без сохранения реального IP на диск).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct ProtectionStatus {
+    #[serde(default)]
+    pub level: ProtectionLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_city: Option<String>,
+    #[serde(default)]
+    pub kill_switch_engaged: bool,
+    #[serde(default)]
+    pub tun_mode: bool,
+}
+
 /// Состояние системного Kill Switch на базе nftables.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct KillSwitchState {
@@ -771,5 +798,19 @@ mod tests {
         assert_eq!(json_blocked, "\"blocked\"");
         let parsed_blocked: DaemonStatus = serde_json::from_str(&json_blocked).unwrap();
         assert_eq!(parsed_blocked, DaemonStatus::Blocked);
+    }
+
+    #[test]
+    fn test_protection_status_serde() {
+        let st = ProtectionStatus {
+            level: ProtectionLevel::Protected,
+            egress_country: Some("DE".to_string()),
+            egress_city: Some("Frankfurt".to_string()),
+            kill_switch_engaged: true,
+            tun_mode: true,
+        };
+        let json = serde_json::to_string(&st).unwrap();
+        let parsed: ProtectionStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, st);
     }
 }

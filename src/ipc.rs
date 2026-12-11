@@ -17,7 +17,8 @@
 use crate::daemon::DaemonEvent;
 use crate::domain::key_parser::ParsedKey;
 use crate::protocol::{
-    CoreType, DaemonConfigOptions, DaemonStatus, KillSwitchState, StartProxyRequest,
+    CoreType, DaemonConfigOptions, DaemonStatus, KillSwitchState, ProtectionStatus,
+    StartProxyRequest,
 };
 use reqwest::Client;
 use reqwest_eventsource::{Event, EventSource};
@@ -212,6 +213,18 @@ impl DaemonClient {
             anyhow::bail!("{err_text}");
         }
         Ok(resp.text().await?)
+    }
+
+    /// Запрашивает результат самопроверки защиты туннеля у демона.
+    pub async fn protection_status(&self) -> anyhow::Result<ProtectionStatus> {
+        let res = self
+            .client
+            .get(format!("{}/api/protection", self.base_url))
+            .send()
+            .await?
+            .json::<ProtectionStatus>()
+            .await?;
+        Ok(res)
     }
 
     /// Запрашивает историю последних событий от демона.
