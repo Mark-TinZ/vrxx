@@ -19,10 +19,15 @@
 //! - Генерацию изолированных микро-конфигураций (L7 Probe) для проверки работоспособности ключей
 
 use crate::domain::key_parser::ParsedKey;
-use crate::protocol::{DaemonConfigOptions, DomainStrategy, RoutingMode};
+use crate::protocol::{BlockStunMode, DaemonConfigOptions, DomainStrategy, Ipv6Mode, RoutingMode};
 use crate::settings::AppSettings;
 use serde_json::json;
 use std::str::FromStr;
+
+/// Стандартные порты STUN/TURN, используемые браузерами для WebRTC ICE.
+pub const STUN_TURN_PORTS: &[u16] = &[
+    3478, 5349, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309,
+];
 
 /// Метка маршрутизации (`fwmark`) для исходящего трафика самого ядра sing-box.
 /// Используется таблицей `inet vrxx_killswitch` в nftables для пропуска трафика ядра к серверу.
@@ -531,6 +536,28 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }));
     }
 
+    // Ранняя блокировка IPv6 на уровне маршрутизации (до bypass_lan и geo-правил)
+    let block_ipv6 = settings.disable_ipv6 || settings.ipv6_mode == Ipv6Mode::Block;
+    if block_ipv6 {
+        rules.push(json!({
+            "ip_version": 6,
+            "action": "reject"
+        }));
+    }
+
+    // Защита от WebRTC/STUN утечек: блокируем STUN/TURN при явном On или когда outbound без UDP
+    let should_block_stun = match settings.block_stun {
+        BlockStunMode::On => true,
+        BlockStunMode::Off => false,
+        BlockStunMode::Auto => !parsed_key.supports_udp(),
+    };
+    if should_block_stun {
+        rules.push(json!({
+            "port": STUN_TURN_PORTS,
+            "action": "reject"
+        }));
+    }
+
     let geodata_dir = dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
         .join("vrxx")
@@ -771,14 +798,6 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }));
     }
 
-    // Блокировка IPv6 на уровне маршрутизации
-    if settings.disable_ipv6 {
-        rules.push(json!({
-            "ip_version": 6,
-            "action": "reject"
-        }));
-    }
-
     // Исключение доменов системной проверки связности ОС (NetworkManager и др.) из проксирования,
     // чтобы сокеты с SO_BINDTODEVICE (например, на wlan0) корректно проверяли доступ в сеть.
     rules.push(json!({
@@ -823,18 +842,18 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
     // =========================================================================
     let mut dns_rules = vec![];
 
+    if block_ipv6 {
+        dns_rules.push(json!({
+            "query_type": ["AAAA"],
+            "action": "reject"
+        }));
+    }
+
     // Прямой резолвинг хоста прокси через local-dns
     if !parsed_key.host.is_empty() && std::net::IpAddr::from_str(&parsed_key.host).is_err() {
         dns_rules.push(json!({
             "domain": [parsed_key.host],
             "server": "local-dns"
-        }));
-    }
-
-    if settings.disable_ipv6 {
-        dns_rules.push(json!({
-            "query_type": ["AAAA"],
-            "action": "reject"
         }));
     }
 
@@ -1549,5 +1568,110 @@ mod tests {
         let val_no_ks: serde_json::Value =
             serde_json::from_str(&build_singbox_config(&key, &opts_no_ks)).unwrap();
         assert!(val_no_ks["route"].get("default_mark").is_none());
+    }
+
+    #[test]
+    fn test_ipv6_reject_rule_precedes_bypass_lan_and_geo_rules() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{DaemonConfigOptions, Ipv6Mode};
+
+        let key = parse_vpn_key(
+            "vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@example.com:443?security=tls&sni=example.com#IPv6Order",
+        )
+        .unwrap();
+        let options = DaemonConfigOptions {
+            disable_ipv6: false,
+            ipv6_mode: Ipv6Mode::Block,
+            bypass_lan: true,
+            route_ru_sites: true,
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &options)).unwrap();
+        let route_rules = val["route"]["rules"].as_array().unwrap();
+        let ipv6_idx = route_rules
+            .iter()
+            .position(|r| r["ip_version"] == 6 && r["action"] == "reject")
+            .unwrap();
+        let lan_idx = route_rules
+            .iter()
+            .position(|r| r["rule_set"] == json!(["geoip-private"]))
+            .unwrap();
+        assert!(
+            ipv6_idx < lan_idx,
+            "Правило блокировки IPv6 должно стоять раньше bypass_lan"
+        );
+
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        assert_eq!(dns_rules[0]["query_type"], json!(["AAAA"]));
+        assert_eq!(dns_rules[0]["action"], "reject");
+    }
+
+    #[test]
+    fn test_stun_blocking_auto_blocks_http_allows_vless() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{BlockStunMode, DaemonConfigOptions};
+
+        let http_key = parse_vpn_key("http://user:pass@1.2.3.4:8080#HTTP").unwrap();
+        let vless_key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#VLESS")
+                .unwrap();
+
+        let opts = DaemonConfigOptions {
+            block_stun: BlockStunMode::Auto,
+            ..Default::default()
+        };
+
+        let http_val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&http_key, &opts)).unwrap();
+        assert!(http_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["port"] == json!(STUN_TURN_PORTS)));
+
+        let vless_val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&vless_key, &opts)).unwrap();
+        assert!(!vless_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["port"] == json!(STUN_TURN_PORTS)));
+    }
+
+    #[test]
+    fn test_stun_blocking_explicit_on_and_off() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{BlockStunMode, DaemonConfigOptions};
+
+        let vless_key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#VLESS")
+                .unwrap();
+        let http_key = parse_vpn_key("http://user:pass@1.2.3.4:8080#HTTP").unwrap();
+
+        let opts_on = DaemonConfigOptions {
+            block_stun: BlockStunMode::On,
+            ..Default::default()
+        };
+        let vless_val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&vless_key, &opts_on)).unwrap();
+        assert!(vless_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["port"] == json!(STUN_TURN_PORTS)));
+
+        let opts_off = DaemonConfigOptions {
+            block_stun: BlockStunMode::Off,
+            ..Default::default()
+        };
+        let http_val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&http_key, &opts_off)).unwrap();
+        assert!(!http_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["port"] == json!(STUN_TURN_PORTS)));
     }
 }
