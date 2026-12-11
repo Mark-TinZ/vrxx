@@ -72,6 +72,31 @@ pub enum DaemonStatus {
     Error,
 }
 
+/// Причина снятия блокировки Kill Switch.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseReason {
+    UserRequested,
+    ServiceStop,
+    EmergencyOverride,
+    StartupCleanup,
+}
+
+/// Состояние системного Kill Switch на базе nftables.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct KillSwitchState {
+    #[serde(default)]
+    pub engaged: bool,
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default)]
+    pub nft_available: bool,
+    #[serde(default)]
+    pub dropped_packets: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_release_reason: Option<ReleaseReason>,
+}
+
 impl DaemonStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -262,6 +287,10 @@ fn default_true() -> bool {
 pub struct DaemonConfigOptions {
     #[serde(default)]
     pub tun_mode: bool,
+    #[serde(default)]
+    pub kill_switch: bool,
+    #[serde(default)]
+    pub kill_switch_persistent: bool,
     #[serde(default = "default_socks_port")]
     pub socks_port: u16,
     #[serde(default = "default_http_port")]
@@ -316,6 +345,8 @@ impl Default for DaemonConfigOptions {
     fn default() -> Self {
         Self {
             tun_mode: false,
+            kill_switch: false,
+            kill_switch_persistent: false,
             socks_port: default_socks_port(),
             http_port: default_http_port(),
             allow_lan: false,
@@ -400,6 +431,8 @@ impl From<&AppSettings> for DaemonConfigOptions {
 
         Self {
             tun_mode: s.tun_mode,
+            kill_switch: false,
+            kill_switch_persistent: false,
             socks_port: s.socks_port,
             http_port: s.http_port,
             allow_lan: s.allow_lan,

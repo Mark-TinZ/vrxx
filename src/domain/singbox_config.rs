@@ -24,6 +24,10 @@ use crate::settings::AppSettings;
 use serde_json::json;
 use std::str::FromStr;
 
+/// Метка маршрутизации (`fwmark`) для исходящего трафика самого ядра sing-box.
+/// Используется таблицей `inet vrxx_killswitch` в nftables для пропуска трафика ядра к серверу.
+pub const SINGBOX_ROUTING_MARK: u32 = 0x255;
+
 /// Домены системной проверки связности ОС (NetworkManager, GNOME, KDE, Firefox, Apple, Microsoft).
 /// Исключаются из FakeIP и направляются через `local-dns` + `direct`, чтобы проверка связности
 /// через `SO_BINDTODEVICE` на физическом интерфейсе (например, `wlan0`) не упиралась в `198.18.0.0/15`.
@@ -803,13 +807,16 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         "direct"
     };
 
-    let route_obj = json!({
+    let mut route_obj = json!({
         "rules": rules,
         "rule_set": rule_sets,
         "default_domain_resolver": "local-dns",
         "final": default_outbound,
         "auto_detect_interface": true
     });
+    if settings.tun_mode && settings.kill_switch {
+        route_obj["default_mark"] = json!(SINGBOX_ROUTING_MARK);
+    }
 
     // =========================================================================
     // 4. КОНФИГУРАЦИЯ DNS (DNS SUB-CONFIG)
@@ -1513,5 +1520,34 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r["action"] == "reject" && r["ip_version"] == 6));
+    }
+
+    #[test]
+    fn test_kill_switch_sets_default_mark_in_tun_mode() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::DaemonConfigOptions;
+
+        let key = parse_vpn_key(
+            "vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&sni=gateway.example.com#MarkTest",
+        )
+        .unwrap();
+
+        let opts_ks = DaemonConfigOptions {
+            tun_mode: true,
+            kill_switch: true,
+            ..Default::default()
+        };
+        let val_ks: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts_ks)).unwrap();
+        assert_eq!(val_ks["route"]["default_mark"], SINGBOX_ROUTING_MARK);
+
+        let opts_no_ks = DaemonConfigOptions {
+            tun_mode: true,
+            kill_switch: false,
+            ..Default::default()
+        };
+        let val_no_ks: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts_no_ks)).unwrap();
+        assert!(val_no_ks["route"].get("default_mark").is_none());
     }
 }

@@ -15,6 +15,7 @@
 //! - [`api`]: HTTP REST API и Server-Sent Events (SSE) эндпоинты (на `/run/vrxx/daemon.sock`)
 //! - [`auth`]: Аутентификация вызывающих процессов через `SO_PEERCRED` и `systemd-logind`
 //! - [`core`]: Менеджер процесса ядра `sing-box` ([`core::ProxyManager`]), парсинг логов и мониторинг
+//! - [`killswitch`]: Системный Kill Switch на базе `nftables` (`inet vrxx_killswitch`)
 //! - [`network`]: Процедуры самовосстановления сети (`self_heal`) и сброс системного прокси GNOME
 //! - [`events`]: Шина широковещательных событий [`events::EventManager`] и кольцевой буфер логов
 //! - [`updater`]: Обнаружение исполняемых файлов сетевого ядра в системе
@@ -23,6 +24,7 @@ pub mod api;
 pub mod auth;
 pub mod core;
 pub mod events;
+pub mod killswitch;
 pub mod network;
 pub mod updater;
 

@@ -227,6 +227,7 @@ fn create_test_proxy_request(socks_port: u16, http_port: u16) -> StartProxyReque
         route_antifilter: false,
         routing_rules: Vec::new(),
         log_level: LogLevel::Info,
+        ..Default::default()
     };
 
     StartProxyRequest {
