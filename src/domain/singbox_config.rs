@@ -19,7 +19,7 @@
 //! - Генерацию изолированных микро-конфигураций (L7 Probe) для проверки работоспособности ключей
 
 use crate::domain::key_parser::ParsedKey;
-use crate::protocol::{DaemonConfigOptions, RoutingMode};
+use crate::protocol::{DaemonConfigOptions, DomainStrategy, RoutingMode};
 use crate::settings::AppSettings;
 use serde_json::json;
 use std::str::FromStr;
@@ -303,6 +303,17 @@ pub fn build_proxy_outbound_and_endpoints(
             tls["fragment_fallback_delay"] = json!("500ms");
         }
 
+        if let Some(alpn_raw) = qp.get("alpn") {
+            let alpn_list: Vec<&str> = alpn_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !alpn_list.is_empty() {
+                tls["alpn"] = json!(alpn_list);
+            }
+        }
+
         if security == "reality" {
             let mut reality = json!({
                 "enabled": true,
@@ -344,6 +355,25 @@ pub fn build_proxy_outbound_and_endpoints(
                 hu["host"] = json!(host);
             }
             proxy_outbound["transport"] = hu;
+        }
+        "http" | "h2" => {
+            let mut http = json!({
+                "type": "http",
+            });
+            if let Some(path) = qp.get("path").filter(|p| !p.is_empty()) {
+                http["path"] = json!(path);
+            }
+            if let Some(host_raw) = qp.get("host").filter(|h| !h.is_empty()) {
+                let hosts: Vec<&str> = host_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !hosts.is_empty() {
+                    http["host"] = json!(hosts);
+                }
+            }
+            proxy_outbound["transport"] = http;
         }
         _ => {}
     }
@@ -898,11 +928,38 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
     serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Параметры генерации конфигурации для изолированной L7-проверки (Sandbox Probe).
+#[derive(Debug, Clone)]
+pub struct ProbeConfigOptions {
+    pub disable_ipv6: bool,
+    pub enable_fragment: bool,
+    pub domain_strategy: DomainStrategy,
+}
+
+impl Default for ProbeConfigOptions {
+    fn default() -> Self {
+        Self {
+            disable_ipv6: true,
+            enable_fragment: false,
+            domain_strategy: DomainStrategy::AsIs,
+        }
+    }
+}
+
 /// Генерирует ультра-легковесный JSON-конфиг для изолированной L7 проверки (Sandbox Probe) отдельного ключа.
 pub fn build_singbox_probe_config(parsed_key: &ParsedKey, probe_port: u16) -> String {
+    build_singbox_probe_config_with_options(parsed_key, probe_port, &ProbeConfigOptions::default())
+}
+
+/// Генерирует JSON-конфиг для изолированной L7 проверки с учётом пользовательских сетевых опций.
+pub fn build_singbox_probe_config_with_options(
+    parsed_key: &ParsedKey,
+    probe_port: u16,
+    opts: &ProbeConfigOptions,
+) -> String {
     let proto_lower = parsed_key.protocol.to_lowercase();
     let (proxy_outbound, endpoints) =
-        build_proxy_outbound_and_endpoints(parsed_key, false, 8, false);
+        build_proxy_outbound_and_endpoints(parsed_key, false, 8, opts.enable_fragment);
 
     let mut outbounds = vec![
         proxy_outbound,
@@ -921,11 +978,24 @@ pub fn build_singbox_probe_config(parsed_key: &ParsedKey, probe_port: u16) -> St
             "server": "local-dns"
         }));
     }
+    if opts.disable_ipv6 {
+        dns_rules.push(json!({
+            "query_type": ["AAAA"],
+            "action": "reject"
+        }));
+    }
 
     let mut route_rules = vec![json!({
         "action": "hijack-dns",
         "port": [53]
     })];
+
+    if opts.disable_ipv6 {
+        route_rules.push(json!({
+            "ip_version": 6,
+            "action": "reject"
+        }));
+    }
 
     if !parsed_key.host.is_empty() {
         if std::net::IpAddr::from_str(&parsed_key.host).is_ok() {
@@ -939,6 +1009,27 @@ pub fn build_singbox_probe_config(parsed_key: &ParsedKey, probe_port: u16) -> St
                 "outbound": "direct"
             }));
         }
+    }
+
+    let mut dns_obj = json!({
+        "servers": [
+            {
+                "tag": "remote-dns",
+                "type": "https",
+                "server": "1.1.1.1",
+                "detour": "proxy"
+            },
+            {
+                "tag": "local-dns",
+                "type": "local"
+            }
+        ],
+        "rules": dns_rules,
+        "final": "remote-dns"
+    });
+    let strategy_lower = opts.domain_strategy.singbox_strategy();
+    if !strategy_lower.is_empty() {
+        dns_obj["strategy"] = json!(strategy_lower);
     }
 
     let mut root = json!({
@@ -961,22 +1052,7 @@ pub fn build_singbox_probe_config(parsed_key: &ParsedKey, probe_port: u16) -> St
             "final": "proxy",
             "auto_detect_interface": true
         },
-        "dns": {
-            "servers": [
-                {
-                    "tag": "remote-dns",
-                    "type": "https",
-                    "server": "1.1.1.1",
-                    "detour": "proxy"
-                },
-                {
-                    "tag": "local-dns",
-                    "type": "local"
-                }
-            ],
-            "rules": dns_rules,
-            "final": "remote-dns"
-        }
+        "dns": dns_obj
     });
 
     if !endpoints.is_empty() {
@@ -1395,5 +1471,47 @@ mod tests {
             }),
             "Домены проверки связности должны иметь direct-правило в route.rules"
         );
+    }
+
+    #[test]
+    fn test_alpn_and_http_transport_parsing() {
+        use crate::domain::key_parser::parse_vpn_key;
+
+        let key = parse_vpn_key(
+            "vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@example.com:443?security=tls&sni=example.com&alpn=h2,http/1.1&type=http&host=cdn.example.com,edge.example.com&path=/api#AlpnHttp",
+        )
+        .unwrap();
+
+        let (outbound, _) = build_proxy_outbound_and_endpoints(&key, false, 8, false);
+        assert_eq!(outbound["tls"]["alpn"], json!(["h2", "http/1.1"]));
+        assert_eq!(outbound["transport"]["type"], "http");
+        assert_eq!(outbound["transport"]["path"], "/api");
+        assert_eq!(
+            outbound["transport"]["host"],
+            json!(["cdn.example.com", "edge.example.com"])
+        );
+    }
+
+    #[test]
+    fn test_probe_config_disables_ipv6_by_default() {
+        use crate::domain::key_parser::parse_vpn_key;
+
+        let key = parse_vpn_key(
+            "vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443?security=tls&sni=example.com#ProbeTest",
+        )
+        .unwrap();
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_probe_config(&key, 12345)).unwrap();
+
+        assert!(val["dns"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["query_type"] == json!(["AAAA"])));
+        assert!(val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["ip_version"] == 6));
     }
 }

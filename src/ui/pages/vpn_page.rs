@@ -1573,9 +1573,11 @@ impl VrxxVpnPage {
             let options = crate::services::ping::PingOptions {
                 algorithm,
                 target_url: settings.ping_target_url,
-                timeout: std::time::Duration::from_secs(4),
+                timeout: std::time::Duration::from_secs(8),
                 proxy_url,
                 concurrency_limit: 1,
+                disable_ipv6: settings.disable_ipv6,
+                enable_fragment: settings.enable_fragment,
             };
 
             let ping_res = if let Ok(rt) = tokio::runtime::Builder::new_current_thread()

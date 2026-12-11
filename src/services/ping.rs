@@ -23,7 +23,7 @@
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Алгоритм замера сетевой задержки.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -114,6 +114,8 @@ pub struct PingOptions {
     pub timeout: Duration,
     pub proxy_url: Option<String>,
     pub concurrency_limit: usize,
+    pub disable_ipv6: bool,
+    pub enable_fragment: bool,
 }
 
 impl Default for PingOptions {
@@ -121,9 +123,11 @@ impl Default for PingOptions {
         Self {
             algorithm: PingAlgorithm::ViaProxyGet,
             target_url: "https://www.gstatic.com/generate_204".to_string(),
-            timeout: Duration::from_secs(4),
+            timeout: Duration::from_secs(8),
             proxy_url: None,
             concurrency_limit: 5,
+            disable_ipv6: true,
+            enable_fragment: false,
         }
     }
 }
@@ -404,11 +408,59 @@ pub async fn ping_via_proxy(
     }
 }
 
+/// Классифицирует текстовую ошибку пробы в `PingResult`, не путая сетевые сбои с auth-ошибкой.
+fn classify_probe_error_str(err_str: &str, is_timeout: bool) -> PingResult {
+    if is_timeout {
+        return PingResult::Timeout;
+    }
+
+    let lower = err_str.to_lowercase();
+    if lower.contains("authentication")
+        || lower.contains("tls handshake")
+        || lower.contains("invalid certificate")
+        || lower.contains("bad certificate")
+        || lower.contains("handshake failure")
+    {
+        PingResult::Error("Handshake failed".to_string())
+    } else {
+        PingResult::Error(format!("Connection error: {err_str}"))
+    }
+}
+
+fn classify_probe_error(err: &reqwest::Error) -> PingResult {
+    classify_probe_error_str(&err.to_string(), err.is_timeout())
+}
+
+async fn read_stderr_task(stderr: Option<tokio::process::ChildStderr>) -> String {
+    let Some(mut err_pipe) = stderr else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(250), err_pipe.read_to_end(&mut buf)).await;
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
 /// 4. L7 Sandbox Probe: Выполняет изолированную глубокую проверку неактивного VPN-ключа через легковесный инстанс sing-box.
 pub async fn ping_isolated_proxy_probe(
     raw_url: &str,
     target_url: &str,
     timeout_duration: Duration,
+) -> PingResult {
+    ping_isolated_proxy_probe_with_options(
+        raw_url,
+        target_url,
+        timeout_duration,
+        &crate::domain::singbox_config::ProbeConfigOptions::default(),
+    )
+    .await
+}
+
+/// 4a. L7 Sandbox Probe с пользовательскими сетевыми опциями и защитой от коллизий портов.
+pub async fn ping_isolated_proxy_probe_with_options(
+    raw_url: &str,
+    target_url: &str,
+    timeout_duration: Duration,
+    probe_opts: &crate::domain::singbox_config::ProbeConfigOptions,
 ) -> PingResult {
     let parsed_key = match crate::domain::key_parser::parse_vpn_key(raw_url) {
         Ok(k) => k,
@@ -427,128 +479,167 @@ pub async fn ping_isolated_proxy_probe(
         }
     };
 
-    // Выделение свободного эфемерного порта ОС на 127.0.0.1
-    let probe_port = match std::net::TcpListener::bind("127.0.0.1:0") {
-        Ok(listener) => match listener.local_addr() {
-            Ok(addr) => addr.port(),
-            Err(e) => return PingResult::Error(format!("Не удалось получить адрес сокета: {e}")),
-        },
-        Err(e) => return PingResult::Error(format!("Не удалось выделить свободный порт: {e}")),
-    };
+    for attempt in 0..2 {
+        // Выделение свободного эфемерного порта ОС на 127.0.0.1
+        let probe_port = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => match listener.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(e) => {
+                    return PingResult::Error(format!("Не удалось получить адрес сокета: {e}"))
+                }
+            },
+            Err(e) => return PingResult::Error(format!("Не удалось выделить свободный порт: {e}")),
+        };
 
-    let config_json =
-        crate::domain::singbox_config::build_singbox_probe_config(&parsed_key, probe_port);
-
-    // Запуск легковесного дочернего процесса sing-box с автоматическим уничтожением при drop
-    let mut cmd = tokio::process::Command::new(&bin_path);
-    cmd.arg("run")
-        .arg("-c")
-        .arg("/dev/stdin")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return PingResult::Error(format!("Не удалось запустить sing-box probe: {e}")),
-    };
-
-    // Передача конфигурации через stdin
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(config_json.as_bytes()).await {
-            let _ = child.kill().await;
-            return PingResult::Error(format!("Ошибка записи конфигурации в stdin: {e}"));
-        }
-        let _ = stdin.shutdown().await;
-    }
-
-    let start = Instant::now();
-
-    // Ожидание открытия SOCKS-порта sing-box (до 350 мс)
-    let mut port_ready = false;
-    let warmup_limit = timeout_duration.min(Duration::from_millis(350));
-    while start.elapsed() < warmup_limit {
-        if tokio::net::TcpStream::connect(("127.0.0.1", probe_port))
-            .await
-            .is_ok()
-        {
-            port_ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    if !port_ready {
-        let _ = child.kill().await;
-        return PingResult::Error(
-            "Не удалось инициализировать сокет проверки sing-box".to_string(),
+        let config_json = crate::domain::singbox_config::build_singbox_probe_config_with_options(
+            &parsed_key,
+            probe_port,
+            probe_opts,
         );
-    }
 
-    // Выполнение сквозного HTTP GET запроса через SOCKS5
-    let socks_url = format!("socks5h://127.0.0.1:{}", probe_port);
-    let proxy = match reqwest::Proxy::all(&socks_url) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = child.kill().await;
-            return PingResult::Error(format!("Ошибка создания SOCKS5 прокси: {e}"));
-        }
-    };
+        // Запуск легковесного дочернего процесса sing-box с автоматическим уничтожением при drop
+        let mut cmd = tokio::process::Command::new(&bin_path);
+        cmd.arg("run")
+            .arg("-c")
+            .arg("/dev/stdin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
 
-    let remaining_timeout = timeout_duration.saturating_sub(start.elapsed());
-    let client = match reqwest::Client::builder()
-        .proxy(proxy)
-        .timeout(remaining_timeout)
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = child.kill().await;
-            return PingResult::Error(format!("Ошибка сборки HTTP-клиента: {e}"));
-        }
-    };
-
-    let http_start = Instant::now();
-    let effective_url = if target_url.trim().is_empty() {
-        "https://www.gstatic.com/generate_204"
-    } else {
-        target_url
-    };
-
-    let request_res =
-        tokio::time::timeout(remaining_timeout, client.get(effective_url).send()).await;
-
-    // Завершение дочернего процесса sing-box
-    let _ = child.kill().await;
-
-    match request_res {
-        Ok(Ok(resp)) => {
-            let status = resp.status();
-            if status.is_success() || status.as_u16() == 204 {
-                PingResult::Success(http_start.elapsed().as_millis())
-            } else {
-                PingResult::Error(format!("HTTP {}", status))
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return PingResult::Error(format!("Не удалось запустить sing-box probe: {e}"))
             }
+        };
+
+        let stderr_handle = tokio::spawn(read_stderr_task(child.stderr.take()));
+
+        // Передача конфигурации через stdin
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(config_json.as_bytes()).await {
+                let _ = child.kill().await;
+                let stderr_text = stderr_handle.await.unwrap_or_default();
+                if !stderr_text.is_empty() {
+                    tracing::warn!(target: "vrxx::ping", host = %parsed_key.host, stderr = %stderr_text, "sing-box probe stdin error");
+                }
+                return PingResult::Error(format!("Ошибка записи конфигурации в stdin: {e}"));
+            }
+            let _ = stdin.shutdown().await;
         }
-        Ok(Err(e)) => {
-            let err_str = e.to_string();
-            if e.is_timeout() {
-                PingResult::Timeout
-            } else if err_str.contains("connection reset")
-                || err_str.contains("broken pipe")
-                || err_str.contains("handshake")
-                || err_str.contains("authentication")
-                || err_str.contains("closed")
-                || err_str.contains("General failure")
+
+        let start = Instant::now();
+
+        // Ожидание открытия SOCKS-порта sing-box (до 2000 мс) с контролем раннего выхода
+        let mut port_ready = false;
+        let mut exited_early = false;
+        let warmup_limit = timeout_duration.min(Duration::from_millis(2000));
+        while start.elapsed() < warmup_limit {
+            if let Ok(Some(_status)) = child.try_wait() {
+                exited_early = true;
+                break;
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", probe_port))
+                .await
+                .is_ok()
             {
-                PingResult::Error("Handshake failed".to_string())
-            } else {
-                PingResult::Error(err_str)
+                port_ready = true;
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        Err(_) => PingResult::Timeout,
+
+        if !port_ready {
+            let _ = child.kill().await;
+            let stderr_text = stderr_handle.await.unwrap_or_default();
+            if attempt == 0 && stderr_text.contains("address already in use") {
+                tracing::debug!(
+                    target: "vrxx::ping",
+                    port = probe_port,
+                    "Ephemeral probe port collision, retrying"
+                );
+                continue;
+            }
+            if !stderr_text.is_empty() {
+                tracing::warn!(
+                    target: "vrxx::ping",
+                    host = %parsed_key.host,
+                    exited_early,
+                    stderr = %stderr_text,
+                    "sing-box probe failed to initialize SOCKS socket"
+                );
+            }
+            return PingResult::Error(
+                "Не удалось инициализировать сокет проверки sing-box".to_string(),
+            );
+        }
+
+        // Выполнение сквозного HTTP GET запроса через SOCKS5
+        let socks_url = format!("socks5h://127.0.0.1:{}", probe_port);
+        let proxy = match reqwest::Proxy::all(&socks_url) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = child.kill().await;
+                return PingResult::Error(format!("Ошибка создания SOCKS5 прокси: {e}"));
+            }
+        };
+
+        let remaining_timeout = timeout_duration.saturating_sub(start.elapsed());
+        let client = match reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(remaining_timeout)
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = child.kill().await;
+                return PingResult::Error(format!("Ошибка сборки HTTP-клиента: {e}"));
+            }
+        };
+
+        let http_start = Instant::now();
+        let effective_url = if target_url.trim().is_empty() {
+            "https://www.gstatic.com/generate_204"
+        } else {
+            target_url
+        };
+
+        let request_res =
+            tokio::time::timeout(remaining_timeout, client.get(effective_url).send()).await;
+
+        // Завершение дочернего процесса sing-box и сбор stderr
+        let _ = child.kill().await;
+        let stderr_text = stderr_handle.await.unwrap_or_default();
+
+        return match request_res {
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                if status.is_success() || status.as_u16() == 204 {
+                    PingResult::Success(http_start.elapsed().as_millis())
+                } else {
+                    if !stderr_text.is_empty() {
+                        tracing::debug!(target: "vrxx::ping", host = %parsed_key.host, status = %status, stderr = %stderr_text, "sing-box probe non-2xx");
+                    }
+                    PingResult::Error(format!("HTTP {}", status))
+                }
+            }
+            Ok(Err(e)) => {
+                if !stderr_text.is_empty() {
+                    tracing::debug!(target: "vrxx::ping", host = %parsed_key.host, error = %e, stderr = %stderr_text, "sing-box probe request error");
+                }
+                classify_probe_error(&e)
+            }
+            Err(_) => {
+                if !stderr_text.is_empty() {
+                    tracing::debug!(target: "vrxx::ping", host = %parsed_key.host, stderr = %stderr_text, "sing-box probe timeout");
+                }
+                PingResult::Timeout
+            }
+        };
     }
+
+    PingResult::Error("Не удалось инициализировать сокет проверки sing-box".to_string())
 }
 
 /// Выполняет замер задержки для одиночной цели согласно переданным параметрам.
@@ -562,16 +653,36 @@ pub async fn ping_target(target: &PingTarget, options: &PingOptions) -> PingResu
             if let Some(proxy_url) = options.proxy_url.as_deref() {
                 ping_via_proxy(false, &options.target_url, Some(proxy_url), options.timeout).await
             } else {
-                ping_isolated_proxy_probe(&target.raw_url, &options.target_url, options.timeout)
-                    .await
+                let probe_opts = crate::domain::singbox_config::ProbeConfigOptions {
+                    disable_ipv6: options.disable_ipv6,
+                    enable_fragment: options.enable_fragment,
+                    ..Default::default()
+                };
+                ping_isolated_proxy_probe_with_options(
+                    &target.raw_url,
+                    &options.target_url,
+                    options.timeout,
+                    &probe_opts,
+                )
+                .await
             }
         }
         PingAlgorithm::ViaProxyHead => {
             if let Some(proxy_url) = options.proxy_url.as_deref() {
                 ping_via_proxy(true, &options.target_url, Some(proxy_url), options.timeout).await
             } else {
-                ping_isolated_proxy_probe(&target.raw_url, &options.target_url, options.timeout)
-                    .await
+                let probe_opts = crate::domain::singbox_config::ProbeConfigOptions {
+                    disable_ipv6: options.disable_ipv6,
+                    enable_fragment: options.enable_fragment,
+                    ..Default::default()
+                };
+                ping_isolated_proxy_probe_with_options(
+                    &target.raw_url,
+                    &options.target_url,
+                    options.timeout,
+                    &probe_opts,
+                )
+                .await
             }
         }
     }
@@ -678,6 +789,7 @@ mod tests {
             timeout: Duration::from_millis(200),
             proxy_url: None,
             concurrency_limit: 2,
+            ..Default::default()
         };
 
         let results = ping_targets_parallel(targets, opts).await;
@@ -735,5 +847,17 @@ mod tests {
             "Dead proxy should not return success: {:?}",
             res
         );
+    }
+
+    #[test]
+    fn test_classify_probe_error_general_failure_not_auth_error() {
+        let res = classify_probe_error_str("SOCKS5 server returned General failure", false);
+        assert!(matches!(res, PingResult::Error(ref s) if !s.contains("Handshake failed")));
+
+        let auth_res = classify_probe_error_str("SOCKS5 authentication failed", false);
+        assert_eq!(auth_res, PingResult::Error("Handshake failed".to_string()));
+
+        let timeout_res = classify_probe_error_str("operation timed out", true);
+        assert_eq!(timeout_res, PingResult::Timeout);
     }
 }
