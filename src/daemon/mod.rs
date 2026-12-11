@@ -15,15 +15,13 @@
 //! - [`api`]: HTTP REST API и Server-Sent Events (SSE) эндпоинты (на `/run/vrxx/daemon.sock`)
 //! - [`auth`]: Аутентификация вызывающих процессов через `SO_PEERCRED` и `systemd-logind`
 //! - [`core`]: Менеджер процесса ядра `sing-box` ([`core::ProxyManager`]), парсинг логов и мониторинг
-//! - [`network`]: Управление виртуальным сетевым интерфейсом TUN (`vrxx-tun`), таблицами маршрутизации Netlink
-//! - [`dns`]: Настройка и защита DNS через `systemd-resolved` (D-Bus `org.freedesktop.resolve1`)
+//! - [`network`]: Процедуры самовосстановления сети (`self_heal`) и сброс системного прокси GNOME
 //! - [`events`]: Шина широковещательных событий [`events::EventManager`] и кольцевой буфер логов
 //! - [`updater`]: Обнаружение исполняемых файлов сетевого ядра в системе
 
 pub mod api;
 pub mod auth;
 pub mod core;
-pub mod dns;
 pub mod events;
 pub mod network;
 pub mod updater;

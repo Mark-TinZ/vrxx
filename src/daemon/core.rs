@@ -17,10 +17,8 @@
 //! - Безопасную запись конфигурации с правами 0600 (/run/vrxx/config.json)
 //! - Асинхронное чтение stdout/stderr потоков ядра и парсинг логов ([`parse_singbox_log`])
 //! - Автоматическую маршрутизацию и разделение логов по категориям (Core vs Access)
-//! - Интеграцию с TUN-менеджером и Dns-менеджером для системного проксирования
 
 use super::events::{DaemonEvent, EventManager, LogSource};
-use super::{dns, network};
 pub use crate::protocol::StartProxyRequest;
 use crate::protocol::{CoreType, DaemonStatus, LogLevel};
 
@@ -160,8 +158,6 @@ pub struct ProxyManager {
     status: Arc<Mutex<DaemonStatus>>,
     event_manager: Arc<EventManager>,
     stop_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-    dns_manager: Arc<Mutex<Option<dns::DnsManager>>>,
-    tun_manager: Arc<Mutex<Option<network::TunManager>>>,
     telemetry_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     telemetry_state: Arc<Mutex<TelemetryState>>,
 }
@@ -174,8 +170,6 @@ impl ProxyManager {
             status: Arc::new(Mutex::new(DaemonStatus::Disconnected)),
             event_manager,
             stop_tx: Arc::new(Mutex::new(None)),
-            dns_manager: Arc::new(Mutex::new(None)),
-            tun_manager: Arc::new(Mutex::new(None)),
             telemetry_handle: Arc::new(Mutex::new(None)),
             telemetry_state: Arc::new(Mutex::new(TelemetryState::default())),
         }
@@ -649,8 +643,6 @@ impl ProxyManager {
         let event_manager = self.event_manager.clone();
         let stop_tx_arc = self.stop_tx.clone();
         let child_pid_arc = self.child_pid.clone();
-        let dns_manager = self.dns_manager.clone();
-        let tun_manager = self.tun_manager.clone();
         let telemetry_handle_arc = self.telemetry_handle.clone();
         let telemetry_state_arc = self.telemetry_state.clone();
 
@@ -710,18 +702,6 @@ impl ProxyManager {
                 down_total,
                 up_total,
             });
-
-            let mut dns_guard = dns_manager.lock().await;
-            let mut tun_guard = tun_manager.lock().await;
-
-            if let Some(tun) = tun_guard.as_mut() {
-                if let Some(dns) = dns_guard.as_ref() {
-                    let _ = dns.reset_dns(tun.if_index as i32).await;
-                }
-                let _ = tun.teardown().await;
-            }
-            *dns_guard = None;
-            *tun_guard = None;
 
             let _ = tokio::process::Command::new("ip")
                 .args(["link", "del", "vrxx-tun"])
@@ -803,20 +783,6 @@ impl ProxyManager {
         {
             let mut pid_guard = self.child_pid.lock().await;
             *pid_guard = None;
-        }
-
-        {
-            let mut dns_guard = self.dns_manager.lock().await;
-            let mut tun_guard = self.tun_manager.lock().await;
-
-            if let Some(tun) = tun_guard.as_mut() {
-                if let Some(dns) = dns_guard.as_ref() {
-                    let _ = dns.reset_dns(tun.if_index as i32).await;
-                }
-                let _ = tun.teardown().await;
-            }
-            *dns_guard = None;
-            *tun_guard = None;
         }
 
         let _ = tokio::process::Command::new("ip")
