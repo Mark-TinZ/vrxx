@@ -112,10 +112,14 @@ pub async fn run_with_manager(event_manager: Arc<events::EventManager>) -> anyho
     // RAII guard для очистки сокета при выходе
     let _cleaner = SocketCleaner(socket_path.clone());
 
-    // 4. Инициализируем менеджер прокси и API
+    // 4. Инициализируем менеджер прокси, восстанавливаем Kill Switch (если был armed) и API
     let proxy_manager = Arc::new(core::ProxyManager::new(event_manager.clone()));
+    if let Err(e) = proxy_manager.kill_switch().reconcile_on_startup().await {
+        tracing::warn!("Kill switch startup reconciliation warning: {}", e);
+    }
+
     let state = Arc::new(api::ApiState {
-        proxy_manager,
+        proxy_manager: proxy_manager.clone(),
         event_manager,
     });
     let app = api::create_router(state);
@@ -143,6 +147,13 @@ pub async fn run_with_manager(event_manager: Arc<events::EventManager>) -> anyho
     axum::serve(listener, make_service)
         .with_graceful_shutdown(shutdown_signal)
         .await?;
+
+    if let Err(e) = proxy_manager
+        .stop_proxy_with_reason(crate::protocol::ReleaseReason::ServiceStop)
+        .await
+    {
+        tracing::warn!("Failed to stop proxy cleanly on daemon shutdown: {}", e);
+    }
 
     tracing::info!("VRXX daemon server stopped gracefully");
     Ok(())

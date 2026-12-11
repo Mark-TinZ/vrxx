@@ -17,6 +17,8 @@
 //! - `GET /api/is_running`: булевый статус активности процесса ядра
 //! - `POST /api/proxy/start`: запуск ядра sing-box с конфигурацией
 //! - `POST /api/proxy/stop`: остановка ядра
+//! - `GET /api/killswitch`: состояние системного Kill Switch
+//! - `POST /api/killswitch/release`: аварийное снятие блокировки Kill Switch
 //! - `GET /api/history`: история последних сообщений лога
 //! - `GET /api/events`: SSE-поток событий в реальном времени
 
@@ -37,7 +39,7 @@ use tokio_stream::StreamExt as _;
 
 use super::core::ProxyManager;
 use super::events::EventManager;
-use crate::protocol::{DaemonStatus, StartProxyRequest};
+use crate::protocol::{DaemonStatus, KillSwitchState, ReleaseReason, StartProxyRequest};
 
 /// Состояние API демона, разделяемое между всеми обработчиками запросов.
 pub struct ApiState {
@@ -123,6 +125,38 @@ async fn stop_proxy_handler(
     }
 }
 
+/// Возвращает текущее состояние системного Kill Switch.
+async fn get_killswitch_handler(State(state): State<Arc<ApiState>>) -> Json<KillSwitchState> {
+    let ks_state = state.proxy_manager.get_killswitch_state().await;
+    tracing::debug!("REST API GET /api/killswitch: {:?}", ks_state);
+    Json(ks_state)
+}
+
+/// Аварийно или явно снимает блокировку Kill Switch.
+async fn release_killswitch_handler(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    tracing::info!("REST API POST /api/killswitch/release: releasing kill switch");
+    match state
+        .proxy_manager
+        .release_killswitch(ReleaseReason::UserRequested)
+        .await
+    {
+        Ok(_) => Ok(Json(serde_json::json!({
+            "status": "released",
+            "message": "Kill switch released successfully"
+        }))),
+        Err(e) => {
+            let err_msg = format!("Failed to release kill switch: {e}");
+            tracing::error!("REST API POST /api/killswitch/release failed: {}", err_msg);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err_msg })),
+            ))
+        }
+    }
+}
+
 /// Возвращает историю последних логов из кольцевого буфера.
 async fn get_history(State(state): State<Arc<ApiState>>) -> Json<Vec<super::events::DaemonEvent>> {
     tracing::debug!("REST API GET /api/history");
@@ -199,6 +233,8 @@ pub fn create_router(state: Arc<ApiState>) -> Router {
         .route("/api/is_running", get(is_running))
         .route("/api/proxy/start", post(start_proxy_handler))
         .route("/api/proxy/stop", post(stop_proxy_handler))
+        .route("/api/killswitch", get(get_killswitch_handler))
+        .route("/api/killswitch/release", post(release_killswitch_handler))
         .route("/api/history", get(get_history))
         .route("/api/events", get(events_handler))
         .layer(middleware::from_fn(auth_middleware))

@@ -89,7 +89,17 @@ WantedBy=multi-user.target
 
 ### TUN-режим (`src/daemon/network.rs` & `sing-box`):
 - Управление интерфейсом `vrxx-tun`, назначение IP-адресов (`172.19.0.1/30` IPv4, `fdfe:dcba:9876::1/126` IPv6), маршрутизация (`auto_route: true, strict_route: true`) и перехват DNS (`hijack-dns`) выполняются нативно ядром `sing-box`.
-- Демон (`network::self_heal` и `ProxyManager::stop_proxy`) очищает возможные сиротские интерфейсы `vrxx-tun`, устаревшие правила `ip rule table 100` и `table 2022` (sing-box 1.13+) и сбрасывает `org.gnome.system.proxy` при старте и после остановки ядра.
+- **Демон (`network::self_heal` и `ProxyManager::stop_proxy`)** очищает возможные сиротские интерфейсы `vrxx-tun`, устаревшие правила `ip rule table 100` и `table 2022` (sing-box 1.13+) и сбрасывает `org.gnome.system.proxy` при старте и после остановки ядра.
+
+### Kill Switch (`src/daemon/killswitch.rs`):
+- Использует отдельную таблицу `inet vrxx_killswitch` с приоритетом `-100` (`policy drop`), пропуская только `lo`, `vrxx-tun`, трафик ядра с `fwmark 0x255` (`route.default_mark`), IP сервера и (опционально) DHCP/LAN.
+- При неожиданном падении ядра блокировка **не снимается**. При штатном `stop_proxy` или `systemctl stop vrxx-daemon` блокировка снимается.
+- Эндпоинты: `GET /api/killswitch` (состояние и счётчик дропнутых пакетов) и `POST /api/killswitch/release`.
+
+### Что делать, если пропала сеть (аварийное снятие блокировки):
+1. Выполнить в терминале: `sudo vrxx --release-killswitch` (работает даже при остановленном демоне).
+2. Либо остановить службу: `sudo systemctl stop vrxx-daemon` (при штатной остановке демон сам удаляет таблицу `inet vrxx_killswitch`).
+3. Для постоянной блокировки включения Kill Switch при старте системы создайте файл `/etc/vrxx/no-killswitch`.
 
 ## 5. Стандарты реализации и CONTRIBUTING
 

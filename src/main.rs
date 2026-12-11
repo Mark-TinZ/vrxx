@@ -51,7 +51,11 @@ struct Cli {
     #[arg(long)]
     tui: bool,
 
-    /// Опциональная подкоманда (tui, daemon)
+    /// Аварийное снятие блокировки Kill Switch (работает без запущенного демона)
+    #[arg(long)]
+    release_killswitch: bool,
+
+    /// Опциональная подкоманда (tui, daemon, release-killswitch)
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -62,11 +66,33 @@ enum Commands {
     Tui,
     /// Запуск в режиме привилегированного фонового демона
     Daemon,
+    /// Аварийное снятие блокировки Kill Switch
+    ReleaseKillswitch,
 }
 
 fn main() -> glib::ExitCode {
     // Разбор аргументов командной строки
     let cli = Cli::parse();
+
+    if cli.release_killswitch || matches!(cli.command, Some(Commands::ReleaseKillswitch)) {
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                eprintln!("Failed to create Tokio runtime: {e}");
+                std::process::exit(1);
+            }
+        };
+        match rt.block_on(daemon::killswitch::KillSwitch::force_release_cli()) {
+            Ok(()) => {
+                println!("VRXX kill switch released.");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("Failed to release VRXX kill switch: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let is_daemon = cli.daemon || matches!(cli.command, Some(Commands::Daemon));
     let is_tui = cli.tui || matches!(cli.command, Some(Commands::Tui));

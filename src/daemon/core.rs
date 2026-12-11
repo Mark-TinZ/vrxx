@@ -19,8 +19,9 @@
 //! - Автоматическую маршрутизацию и разделение логов по категориям (Core vs Access)
 
 use super::events::{DaemonEvent, EventManager, LogSource};
+use super::killswitch::{KillSwitch, KillSwitchPolicy};
 pub use crate::protocol::StartProxyRequest;
-use crate::protocol::{CoreType, DaemonStatus, LogLevel};
+use crate::protocol::{CoreType, DaemonStatus, KillSwitchState, LogLevel, ReleaseReason};
 
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
@@ -158,6 +159,7 @@ pub struct ProxyManager {
     status: Arc<Mutex<DaemonStatus>>,
     event_manager: Arc<EventManager>,
     stop_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    kill_switch: Arc<KillSwitch>,
     telemetry_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     telemetry_state: Arc<Mutex<TelemetryState>>,
 }
@@ -165,14 +167,41 @@ pub struct ProxyManager {
 impl ProxyManager {
     /// Создает новый экземпляр ProxyManager.
     pub fn new(event_manager: Arc<EventManager>) -> Self {
+        Self::new_with_killswitch(event_manager, Arc::new(KillSwitch::from_env()))
+    }
+
+    /// Создает новый экземпляр ProxyManager с явно заданным контроллером Kill Switch.
+    pub fn new_with_killswitch(
+        event_manager: Arc<EventManager>,
+        kill_switch: Arc<KillSwitch>,
+    ) -> Self {
         Self {
             child_pid: Arc::new(Mutex::new(None)),
             status: Arc::new(Mutex::new(DaemonStatus::Disconnected)),
             event_manager,
             stop_tx: Arc::new(Mutex::new(None)),
+            kill_switch,
             telemetry_handle: Arc::new(Mutex::new(None)),
             telemetry_state: Arc::new(Mutex::new(TelemetryState::default())),
         }
+    }
+
+    /// Возвращает ссылку на менеджер Kill Switch.
+    pub fn kill_switch(&self) -> &Arc<KillSwitch> {
+        &self.kill_switch
+    }
+
+    /// Возвращает текущее состояние системного Kill Switch.
+    pub async fn get_killswitch_state(&self) -> KillSwitchState {
+        self.kill_switch.state().await
+    }
+
+    /// Снимает блокировку Kill Switch с указанием причины.
+    pub async fn release_killswitch(&self, reason: ReleaseReason) -> anyhow::Result<()> {
+        self.kill_switch
+            .release(reason)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// Корректно останавливает задачу опроса телеметрии Clash API и рассылает событие нулевой скорости.
@@ -409,6 +438,48 @@ impl ProxyManager {
         }
 
         // =========================================================================
+        // 4.5. ПРЕДВАРИТЕЛЬНОЕ ВКЛЮЧЕНИЕ KILL SWITCH (FAIL-CLOSED)
+        // =========================================================================
+        let mut kill_switch_engaged_here = false;
+        if options.tun_mode && options.kill_switch {
+            if let Err(e) = self.kill_switch.probe_nft_bin().await {
+                let err_msg = format!("KillSwitchUnavailable: {e}");
+                tracing::error!("{err_msg}");
+                {
+                    let mut status = self.status.lock().await;
+                    *status = DaemonStatus::Error;
+                    self.event_manager
+                        .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+                }
+                anyhow::bail!("{err_msg}");
+            }
+
+            let server_ips = resolve_host_ips(&profile.host, profile.port).await;
+            let policy = KillSwitchPolicy {
+                tun_interface: "vrxx-tun".to_string(),
+                routing_mark: crate::domain::singbox_config::SINGBOX_ROUTING_MARK,
+                server_ips,
+                server_port: profile.port,
+                bypass_lan: options.bypass_lan,
+                allow_ipv6_tunnel: !options.disable_ipv6,
+                persistent: options.kill_switch_persistent,
+            };
+
+            if let Err(e) = self.kill_switch.engage(policy).await {
+                let err_msg = format!("Failed to engage kill switch: {e}");
+                tracing::error!("{err_msg}");
+                {
+                    let mut status = self.status.lock().await;
+                    *status = DaemonStatus::Error;
+                    self.event_manager
+                        .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+                }
+                anyhow::bail!("{err_msg}");
+            }
+            kill_switch_engaged_here = true;
+        }
+
+        // =========================================================================
         // 5. SUPERVISED PROCESS EXECUTION
         // =========================================================================
         if options.tun_mode {
@@ -428,7 +499,7 @@ impl ProxyManager {
             config_path
         );
 
-        let mut child = Command::new(&bin_path)
+        let mut child = match Command::new(&bin_path)
             .arg("run")
             .arg("-c")
             .arg(&config_path)
@@ -436,7 +507,23 @@ impl ProxyManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                if kill_switch_engaged_here {
+                    let _ = self
+                        .kill_switch
+                        .release(ReleaseReason::StartupCleanup)
+                        .await;
+                }
+                let mut status = self.status.lock().await;
+                *status = DaemonStatus::Error;
+                self.event_manager
+                    .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
+                return Err(e.into());
+            }
+        };
 
         let child_pid = child
             .id()
@@ -643,6 +730,7 @@ impl ProxyManager {
         let event_manager = self.event_manager.clone();
         let stop_tx_arc = self.stop_tx.clone();
         let child_pid_arc = self.child_pid.clone();
+        let kill_switch_arc = self.kill_switch.clone();
         let telemetry_handle_arc = self.telemetry_handle.clone();
         let telemetry_state_arc = self.telemetry_state.clone();
 
@@ -662,6 +750,11 @@ impl ProxyManager {
                                     child_pid,
                                     exit_status
                                 );
+                                if kill_switch_arc.state().await.engaged {
+                                    tracing::warn!(
+                                        "Kill switch remains ENGAGED after unexpected core exit to prevent leaks"
+                                    );
+                                }
                                 *status = DaemonStatus::Error;
                                 event_manager
                                     .broadcast(DaemonEvent::StatusChanged(DaemonStatus::Error));
@@ -716,8 +809,14 @@ impl ProxyManager {
         Ok(())
     }
 
-    /// Выполняет корректную остановку процесса ядра sing-box.
+    /// Выполняет корректную остановку процесса ядра sing-box и снимает Kill Switch.
     pub async fn stop_proxy(&self) -> anyhow::Result<()> {
+        self.stop_proxy_with_reason(ReleaseReason::UserRequested)
+            .await
+    }
+
+    /// Выполняет корректную остановку процесса ядра и снимает Kill Switch с указанной причиной.
+    pub async fn stop_proxy_with_reason(&self, reason: ReleaseReason) -> anyhow::Result<()> {
         let pid_opt = {
             let guard = self.child_pid.lock().await;
             *guard
@@ -728,6 +827,9 @@ impl ProxyManager {
             None => {
                 tracing::debug!("Proxy process is already stopped");
                 self.stop_telemetry().await;
+                if let Err(e) = self.kill_switch.release(reason).await {
+                    tracing::warn!("Failed to release kill switch on stop_proxy: {}", e);
+                }
                 let mut status = self.status.lock().await;
                 *status = DaemonStatus::Disconnected;
                 return Ok(());
@@ -795,6 +897,10 @@ impl ProxyManager {
         let config_path = resolve_daemon_config_path();
         let _ = tokio::fs::remove_file(&config_path).await;
 
+        if let Err(e) = self.kill_switch.release(reason).await {
+            tracing::warn!("Failed to release kill switch after core stop: {}", e);
+        }
+
         {
             let mut status = self.status.lock().await;
             *status = DaemonStatus::Disconnected;
@@ -804,6 +910,31 @@ impl ProxyManager {
 
         tracing::info!("Proxy stopped successfully");
         Ok(())
+    }
+}
+
+/// Предварительно резолвит хост прокси-сервера в IP-адреса для правил Kill Switch.
+async fn resolve_host_ips(host: &str, port: u16) -> Vec<std::net::IpAddr> {
+    if host.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return vec![ip];
+    }
+    let effective_port = if port == 0 { 443 } else { port };
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host, effective_port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => {
+            let mut ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
+            ips.sort();
+            ips.dedup();
+            ips
+        }
+        _ => Vec::new(),
     }
 }
 

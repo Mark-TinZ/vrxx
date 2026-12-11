@@ -68,7 +68,8 @@ flowchart TD
 - **Системный сервис:** Устанавливается в `/usr/lib/systemd/system/vrxx-daemon.service` и запускается от пользователя `root`.
 - **Unix Domain Socket:** Демон слушает сокет `/run/vrxx/daemon.sock` (права `0666` или группа `wheel`/`vrxx`) через `Tokio Async Unix Listener`.
 - **Компоненты демона:**
-  - **ProxyManager**: управляет жизненным циклом процесса Sing-box (запуск `sing-box run -c stdin`, остановка, мониторинг падений).
+  - **ProxyManager**: управляет жизненным циклом процесса Sing-box (запуск `sing-box run -c stdin`, остановка, мониторинг падений) и интеграцией с Kill Switch.
+  - **KillSwitch (`killswitch.rs`)**: системный Kill Switch на `nftables` (таблица `inet vrxx_killswitch`), блокирующий трафик вне `vrxx-tun` и поддерживающий персистентный флаг `/var/lib/vrxx/killswitch.armed`.
   - **Network (`network.rs`)**: процедуры самовосстановления (`self_heal` — очистка сиротских интерфейсов `vrxx-tun`, старых правил маршрутизации `table 100` и `table 2022` и сброс системного прокси GNOME при отключении).
   - **EventManager**: кольцевой буфер и широковещательный канал для трансляции логов и событий в реальном времени.
 

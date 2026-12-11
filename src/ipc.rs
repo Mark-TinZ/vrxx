@@ -16,7 +16,9 @@
 
 use crate::daemon::DaemonEvent;
 use crate::domain::key_parser::ParsedKey;
-use crate::protocol::{CoreType, DaemonConfigOptions, DaemonStatus, StartProxyRequest};
+use crate::protocol::{
+    CoreType, DaemonConfigOptions, DaemonStatus, KillSwitchState, StartProxyRequest,
+};
 use reqwest::Client;
 use reqwest_eventsource::{Event, EventSource};
 use tokio_stream::StreamExt;
@@ -164,6 +166,35 @@ impl DaemonClient {
             .json::<DaemonStatus>()
             .await?;
         Ok(res)
+    }
+
+    /// Запрашивает текущее состояние системного Kill Switch у демона.
+    pub async fn killswitch_state(&self) -> anyhow::Result<KillSwitchState> {
+        let res = self
+            .client
+            .get(format!("{}/api/killswitch", self.base_url))
+            .send()
+            .await?
+            .json::<KillSwitchState>()
+            .await?;
+        Ok(res)
+    }
+
+    /// Отправляет команду на снятие блокировки Kill Switch.
+    pub async fn release_killswitch(&self) -> anyhow::Result<String> {
+        let resp = self
+            .client
+            .post(format!("{}/api/killswitch/release", self.base_url))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let err_text = resp
+                .text()
+                .await
+                .unwrap_or_else(|_| "Daemon error".to_string());
+            anyhow::bail!("{err_text}");
+        }
+        Ok(resp.text().await?)
     }
 
     /// Запрашивает историю последних событий от демона.
