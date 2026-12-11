@@ -30,10 +30,11 @@
 
 | Поле | Тип | По умолчанию | Описание |
 | --- | --- | --- | --- |
+| `settings_version` | u32 | `2` | Версия схемы настроек (v2: безопасные дефолты TUN + Kill Switch + Auto-Reconnect) |
 | `theme` | String | `"default"` | Тема оформления UI: `"default"` (авто), `"force-light"`, `"force-dark"` |
 | `language` | String | `"system"` | Язык интерфейса: `"system"` (по переменным окружения), `"ru"`, `"en"` |
 | `core` | String | `"sing-box"` | Выбранное ядро проксирования (Sing-box) |
-| `tun_mode` | bool | `false` | Режим прозрачного проксирования через сетевой интерфейс (TUN, gVisor stack) |
+| `tun_mode` | bool | `true` | Режим прозрачного проксирования через сетевой интерфейс (TUN, gVisor stack) |
 | `autostart` | bool | `true` | Добавление в автозагрузку системы (`~/.config/autostart/`) |
 | `connect_on_startup` | bool | `false` | Автоматически подключать активный профиль при старте |
 | `notifications` | bool | `true` | Системные уведомления (desktop notifications) |
@@ -74,7 +75,15 @@
 | `block_ads` | bool | `false` | Блокировать рекламные домены (`geosite-ads`) |
 | `auto_update_geodata` | bool | `true` | Автоматически обновлять базы гео-данных (GeoIP / GeoSite .srs) |
 | `geodata_update_interval_days` | u32 | `7` | Интервал автообновления гео-баз в днях (1, 7, 14, 30) |
-| `disable_ipv6` | bool | `true` | Блокировать весь IPv6 трафик (отклонять AAAA запросы) |
+| `disable_ipv6` | bool | `true` | Блокировать весь IPv6 трафик (legacy, синхронизируется с `ipv6_mode`) |
+| `ipv6_mode` | String | `"block"` | Режим обработки IPv6: `"block"` (блокировка) или `"tunnel"` (через туннель) |
+| `block_stun` | String | `"auto"` | Блокировка STUN/TURN для защиты WebRTC: `"auto"` (если outbound без UDP), `"on"`, `"off"` |
+| `kill_switch` | bool | `true` | Системный Kill Switch на `nftables` (`inet vrxx_killswitch`) |
+| `kill_switch_persistent` | bool | `true` | Сохранять блокировку Kill Switch при перезапуске демона и перезагрузке |
+| `auto_reconnect` | bool | `true` | Автоматическое переподключение с backoff при падении ядра или сбое health-check |
+| `max_reconnect_attempts` | u32 | `10` | Максимум попыток переподключения до перехода в `Blocked` |
+| `health_check_interval_secs` | u32 | `15` | Интервал сквозного health-check через туннель в секундах |
+| `health_check_urls` | Vec<String> | 2 URL | Список URL для проверки связности туннеля |
 | `routing_rules` | Vec<RoutingRule>| `[]` | Пользовательские правила маршрутизации |
 | `groups` | Vec<VpnGroupData> | `[]` | Пользовательские группы для организации ключей |
 | `subscriptions` | Vec<VpnSubscriptionData> | `[]` | Подписки на удаленные списки VPN-ключей |

@@ -314,6 +314,44 @@ fn default_health_check_urls() -> Vec<String> {
     ]
 }
 
+/// Режим обработки IPv6-трафика.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Ipv6Mode {
+    #[default]
+    Block,
+    Tunnel,
+}
+
+impl From<&str> for Ipv6Mode {
+    fn from(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "tunnel" => Self::Tunnel,
+            _ => Self::Block,
+        }
+    }
+}
+
+/// Политика блокировки STUN/TURN для предотвращения WebRTC-утечек.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockStunMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl From<&str> for BlockStunMode {
+    fn from(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "on" | "true" => Self::On,
+            "off" | "false" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Строго типизированные параметры конфигурации, передаваемые клиентом в демон.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct DaemonConfigOptions {
@@ -353,6 +391,10 @@ pub struct DaemonConfigOptions {
     pub bypass_lan: bool,
     #[serde(default)]
     pub disable_ipv6: bool,
+    #[serde(default)]
+    pub ipv6_mode: Ipv6Mode,
+    #[serde(default)]
+    pub block_stun: BlockStunMode,
     #[serde(default)]
     pub enable_fake_dns: bool,
     #[serde(default)]
@@ -402,6 +444,8 @@ impl Default for DaemonConfigOptions {
             block_ads: false,
             bypass_lan: true,
             disable_ipv6: false,
+            ipv6_mode: Ipv6Mode::Block,
+            block_stun: BlockStunMode::Auto,
             enable_fake_dns: false,
             domain_strategy: DomainStrategy::AsIs,
             routing_mode: RoutingMode::Bypass,
@@ -475,12 +519,12 @@ impl From<&AppSettings> for DaemonConfigOptions {
 
         Self {
             tun_mode: s.tun_mode,
-            kill_switch: false,
-            kill_switch_persistent: false,
-            auto_reconnect: false,
-            max_reconnect_attempts: default_max_reconnect_attempts(),
-            health_check_interval_secs: default_health_check_interval_secs(),
-            health_check_urls: default_health_check_urls(),
+            kill_switch: s.kill_switch,
+            kill_switch_persistent: s.kill_switch_persistent,
+            auto_reconnect: s.auto_reconnect,
+            max_reconnect_attempts: s.max_reconnect_attempts,
+            health_check_interval_secs: s.health_check_interval_secs,
+            health_check_urls: s.health_check_urls.clone(),
             socks_port: s.socks_port,
             http_port: s.http_port,
             allow_lan: s.allow_lan,
@@ -492,6 +536,8 @@ impl From<&AppSettings> for DaemonConfigOptions {
             block_ads: s.block_ads,
             bypass_lan: s.bypass_lan,
             disable_ipv6: s.disable_ipv6,
+            ipv6_mode: Ipv6Mode::from(s.ipv6_mode.as_str()),
+            block_stun: BlockStunMode::from(s.block_stun.as_str()),
             enable_fake_dns: s.enable_fake_dns,
             domain_strategy: DomainStrategy::from(s.domain_strategy.as_str()),
             routing_mode: RoutingMode::from(s.routing_mode.as_str()),
