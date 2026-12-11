@@ -749,16 +749,93 @@ impl VrxxVpnPage {
 
             let events = client.subscribe_events();
             while let Ok(event) = events.recv().await {
-                if let crate::daemon::DaemonEvent::StatusChanged(status) = event {
-                    if let Some(page) = page_weak.upgrade() {
-                        page.handle_daemon_status_change(status);
-                    } else {
-                        tracing::debug!("VPN page destroyed, terminating daemon event listener");
+                match event {
+                    crate::daemon::DaemonEvent::StatusChanged(status) => {
+                        if let Some(page) = page_weak.upgrade() {
+                            page.handle_daemon_status_change(status);
+                        } else {
+                            tracing::debug!(
+                                "VPN page destroyed, terminating daemon event listener"
+                            );
+                            break;
+                        }
+                    }
+                    crate::daemon::DaemonEvent::Traffic {
+                        down_total,
+                        up_total,
+                        ..
+                    } => {
+                        if let Some(page) = page_weak.upgrade() {
+                            page.handle_daemon_traffic(down_total, up_total);
+                        } else {
+                            tracing::debug!(
+                                "VPN page destroyed, terminating daemon event listener"
+                            );
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Обновляет счётчики переданного трафика из SSE-событий демона (`DaemonEvent::Traffic`).
+    fn handle_daemon_traffic(&self, total_down: u64, total_up: u64) {
+        let imp = self.imp();
+        if !imp.is_connected.get() {
+            return;
+        }
+
+        *imp.bytes_down.borrow_mut() = total_down;
+        *imp.bytes_up.borrow_mut() = total_up;
+
+        let down_str = Self::format_bytes(total_down);
+        let up_str = Self::format_bytes(total_up);
+
+        if let Some(model) = imp.model.borrow().as_ref() {
+            for i in 0..model.n_items() {
+                if let Some(item) = model
+                    .item(i)
+                    .and_then(|obj| obj.downcast::<VpnKeyObject>().ok())
+                {
+                    if item.is_active() {
+                        item.set_traffic_down(down_str.clone());
+                        item.set_traffic_up(up_str.clone());
+
+                        if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
+                            w.update_stats(
+                                &item.time_connected(),
+                                &down_str,
+                                &up_str,
+                                &item.ping(),
+                            );
+                        }
                         break;
                     }
                 }
             }
-        });
+        }
+    }
+
+    fn format_bytes(b: u64) -> String {
+        const TB: f64 = 1_099_511_627_776_f64;
+        const GB: f64 = 1_073_741_824_f64;
+        const MB: f64 = 1_048_576_f64;
+        const KB: f64 = 1_024_f64;
+        let bf = b as f64;
+
+        if bf >= TB {
+            format!("{:.2} TB", bf / TB)
+        } else if bf >= GB {
+            format!("{:.2} GB", bf / GB)
+        } else if bf >= MB {
+            format!("{:.1} MB", bf / MB)
+        } else if bf >= KB {
+            format!("{:.0} KB", bf / KB)
+        } else {
+            format!("{b} B")
+        }
     }
 
     // =========================================================================
@@ -980,83 +1057,6 @@ impl VrxxVpnPage {
                                                 &item.ping(),
                                             );
                                         }
-
-                                        let item_clone_stats = item.clone();
-                                        let page_weak_stats = page.downgrade();
-
-                                        glib::spawn_future_local(async move {
-                                            let client = match reqwest::Client::builder()
-                                                .timeout(std::time::Duration::from_secs(2))
-                                                .build()
-                                            {
-                                                Ok(c) => c,
-                                                Err(_) => return,
-                                            };
-
-                                            let res = client
-                                                .get("http://127.0.0.1:9090/connections")
-                                                .send()
-                                                .await;
-                                            if let Ok(resp) = res {
-                                                if let Ok(json) =
-                                                    resp.json::<serde_json::Value>().await
-                                                {
-                                                    let total_down = json
-                                                        .get("downloadTotal")
-                                                        .or_else(|| json.get("download_total"))
-                                                        .and_then(|v| v.as_u64())
-                                                        .unwrap_or(0);
-                                                    let total_up = json
-                                                        .get("uploadTotal")
-                                                        .or_else(|| json.get("upload_total"))
-                                                        .and_then(|v| v.as_u64())
-                                                        .unwrap_or(0);
-
-                                                    let format_bytes = |b: u64| -> String {
-                                                        let tb = 1_099_511_627_776_f64;
-                                                        let gb = 1_073_741_824_f64;
-                                                        let mb = 1_048_576_f64;
-                                                        let kb = 1_024_f64;
-                                                        let bf = b as f64;
-
-                                                        if bf >= tb {
-                                                            format!("{:.2} TB", bf / tb)
-                                                        } else if bf >= gb {
-                                                            format!("{:.2} GB", bf / gb)
-                                                        } else if bf >= mb {
-                                                            format!("{:.1} MB", bf / mb)
-                                                        } else if bf >= kb {
-                                                            format!("{:.0} KB", bf / kb)
-                                                        } else {
-                                                            format!("{b} B")
-                                                        }
-                                                    };
-                                                    let down_str = format_bytes(total_down);
-                                                    let up_str = format_bytes(total_up);
-                                                    item_clone_stats
-                                                        .set_traffic_down(down_str.clone());
-                                                    item_clone_stats.set_traffic_up(up_str.clone());
-
-                                                    if let Some(p) = page_weak_stats.upgrade() {
-                                                        *p.imp().bytes_down.borrow_mut() =
-                                                            total_down;
-                                                        *p.imp().bytes_up.borrow_mut() = total_up;
-
-                                                        if let Some(w) = p
-                                                            .root()
-                                                            .and_downcast::<crate::window::VrxxWindow>(
-                                                        ) {
-                                                            w.update_stats(
-                                                                &item_clone_stats.time_connected(),
-                                                                &down_str,
-                                                                &up_str,
-                                                                &item_clone_stats.ping(),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        });
                                     }
                                     break;
                                 }
