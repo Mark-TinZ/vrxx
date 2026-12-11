@@ -239,6 +239,45 @@ pub fn get_log_directory() -> PathBuf {
         .join("logs")
 }
 
+fn first_env_dir(var_name: &str) -> Option<PathBuf> {
+    std::env::var_os(var_name).and_then(|val| {
+        let s = val.to_string_lossy();
+        let first = s.split(':').next()?.trim();
+        if first.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(first))
+        }
+    })
+}
+
+fn resolve_daemon_log_directory(
+    logs_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = logs_dir {
+        return dir;
+    }
+    if let Some(dir) = state_dir {
+        return dir.join("logs");
+    }
+    if let Some(dir) = runtime_dir {
+        return dir.join("logs");
+    }
+    get_log_directory()
+}
+
+/// Возвращает каталог логов системного демона с приоритетом systemd-директорий
+/// (`LOGS_DIRECTORY` -> `STATE_DIRECTORY/logs` -> `RUNTIME_DIRECTORY/logs` -> `get_log_directory()`).
+pub fn get_daemon_log_directory() -> PathBuf {
+    resolve_daemon_log_directory(
+        first_env_dir("LOGS_DIRECTORY"),
+        first_env_dir("STATE_DIRECTORY"),
+        first_env_dir("RUNTIME_DIRECTORY"),
+    )
+}
+
 /// Выполняет очистку каталога логов:
 /// 1. Удаляет файлы старше `MAX_LOG_AGE_SECS` (7 дней).
 /// 2. Если суммарный объем каталога превышает `MAX_TOTAL_LOGS_SIZE_BYTES` (50 МБ),
@@ -426,23 +465,13 @@ pub fn init_daemon_logging(
     config: LoggerConfig,
     sse_layer: crate::daemon::events::SseTracingLayer,
 ) -> WorkerGuard {
-    let log_dir = get_log_directory();
+    let log_dir = get_daemon_log_directory();
     let _ = fs::create_dir_all(&log_dir);
     cleanup_old_logs(&log_dir);
-
-    let rolling_appender = tracing_appender::rolling::daily(&log_dir, "daemon.log");
-    let (non_blocking, guard) = tracing_appender::non_blocking(rolling_appender);
 
     let initial_filter = build_filter(&config.initial_level);
     let (reload_layer, reload_handle) = reload::Layer::new(initial_filter);
     let _ = RELOAD_HANDLE.set(reload_handle);
-
-    let file_layer = tracing_subscriber::fmt::layer()
-        .with_writer(non_blocking)
-        .with_ansi(false)
-        .with_target(true)
-        .with_level(true)
-        .with_thread_ids(true);
 
     let console_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
@@ -450,6 +479,31 @@ pub fn init_daemon_logging(
         .with_target(false);
 
     let ui_layer = ConsoleUiTracingLayer;
+
+    let (file_layer, guard) = match tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("daemon.log")
+        .build(&log_dir)
+    {
+        Ok(rolling_appender) => {
+            let (non_blocking, guard) = tracing_appender::non_blocking(rolling_appender);
+            let layer = tracing_subscriber::fmt::layer()
+                .with_writer(non_blocking)
+                .with_ansi(false)
+                .with_target(true)
+                .with_level(true)
+                .with_thread_ids(true);
+            (Some(layer), guard)
+        }
+        Err(err) => {
+            eprintln!(
+                "[vrxx-logger] Warning: file logging disabled for '{}': {err}",
+                log_dir.display()
+            );
+            let (_, guard) = tracing_appender::non_blocking(std::io::sink());
+            (None, guard)
+        }
+    };
 
     let _ = tracing_subscriber::registry()
         .with(reload_layer)
@@ -545,5 +599,33 @@ mod tests {
         assert_eq!(received.message, "Broadcaster async test");
         assert_eq!(received.level, "info");
         assert_eq!(received.source, LogSource::App);
+    }
+
+    #[test]
+    fn test_resolve_daemon_log_directory_precedence() {
+        assert_eq!(
+            resolve_daemon_log_directory(
+                Some(PathBuf::from("/var/log/vrxx")),
+                Some(PathBuf::from("/var/lib/vrxx")),
+                Some(PathBuf::from("/run/vrxx")),
+            ),
+            PathBuf::from("/var/log/vrxx")
+        );
+        assert_eq!(
+            resolve_daemon_log_directory(
+                None,
+                Some(PathBuf::from("/var/lib/vrxx")),
+                Some(PathBuf::from("/run/vrxx")),
+            ),
+            PathBuf::from("/var/lib/vrxx/logs")
+        );
+        assert_eq!(
+            resolve_daemon_log_directory(None, None, Some(PathBuf::from("/run/vrxx"))),
+            PathBuf::from("/run/vrxx/logs")
+        );
+        assert_eq!(
+            resolve_daemon_log_directory(None, None, None),
+            get_log_directory()
+        );
     }
 }

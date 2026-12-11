@@ -38,11 +38,13 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # Memory Protection: Keep false for Go runtime (sing-box) compatibility
 MemoryDenyWriteExecute=false
 
-# Socket & State Directories (/run/vrxx for daemon.sock, /var/lib/vrxx for killswitch.armed)
+# Socket, State & Log Directories (/run/vrxx, /var/lib/vrxx, /var/log/vrxx)
 RuntimeDirectory=vrxx
 RuntimeDirectoryMode=0755
 StateDirectory=vrxx
 StateDirectoryMode=0755
+LogsDirectory=vrxx
+LogsDirectoryMode=0755
 
 [Install]
 WantedBy=multi-user.target
