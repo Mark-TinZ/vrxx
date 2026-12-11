@@ -66,6 +66,10 @@ VRXX динамически генерирует полную JSON-конфиг�
 - **TLS Фрагментация (`tls.fragment`)**: При включении `enable_fragment = true` разбивает ClientHello TLS на мелкие фрагменты (`fragment_fallback_delay: "500ms"`), обходя DPI-блокировки SNI.
 - **Сниффинг (Sniffing)**: объявляется как отдельное правило в цепочке маршрутизации `route.rules` (`{"action": "sniff"}`).
 - **Перехват DNS**: централизованный перехват через правило `{"action": "hijack-dns", "port": [53]}` в `route.rules`.
+- **Маркировка трафика ядра (`default_mark`)**: при активном `tun_mode` и `kill_switch` в секцию `route` добавляется `"default_mark": 597` (`0x255`), чтобы `nftables` Kill Switch отличал исходящий трафик самого `sing-box` без `auto_redirect`.
+- **Ранняя блокировка IPv6 и защита WebRTC/STUN**: при `ipv6_mode = "block"` правило `ip_version: 6 -> reject` ставится сразу после `hijack-dns`/`sniff` (до гео-правил и `bypass_lan`), а `query_type: ["AAAA"] -> reject` — первым правилом `dns.rules`. Для защиты от WebRTC-утечек при отсутствии UDP у протокола (`ParsedKey::supports_udp() == false`, например HTTP) или при `block_stun = "on"` порты STUN/TURN (`STUN_TURN_PORTS`) отклоняются.
+- **Умная маршрутизация по странам и DNS без утечек**: режимы `full` (весь трафик и DNS через туннель, `bypass_lan` отключён), `smart` (выбранные страны `direct_countries` идут напрямую батч-правилами SRS, их DNS — через шифрованный `direct-dns` DoH), `compat` (совместимый split tunneling с системным `local-dns`). Поддерживаются RU, CN, IR, BY, KZ, TR, UA через `SUPPORTED_COUNTRIES`.
+- **Исключение проверки связности ОС из FakeIP**: домены `CONNECTIVITY_CHECK_DOMAINS` (`ping.archlinux.org`, `nmcheck.gnome.org` и др.) резолвятся через `local-dns` до правил `fake-dns` и направляются в `direct`, чтобы `NetworkManager` (`SO_BINDTODEVICE`) не получал фейковые IP `198.18.0.0/15` и не показывал ложный статус «Ограниченное подключение».
 - **TUN интерфейс**: стек `gvisor` с объединенным пулом адресов `address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]`.
 
 ### 2. Входящие соединения (Inbounds)

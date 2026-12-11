@@ -180,6 +180,13 @@
           </object>
         </child>
 
+        <!-- Баннер состояния (Reconnecting / Blocked / Proxy Warning) по GNOME HIG -->
+        <child type="top">
+          <object class="AdwBanner" id="status_banner">
+            <property name="revealed">False</property>
+          </object>
+        </child>
+
         <!-- ================================================================= -->
         <!-- 2. ОСНОВНОЙ СПИСОК VPN-ПОДКЛЮЧЕНИЙ, ГРУПП И ПОДПИСОК              -->
         <!-- ================================================================= -->

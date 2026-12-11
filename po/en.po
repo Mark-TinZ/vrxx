@@ -2418,3 +2418,105 @@ msgstr "Ping: -"
 
 msgid "Server Name"
 msgstr "Server Name"
+
+msgid "Reconnecting..."
+msgstr "Reconnecting..."
+
+msgid "Network blocked"
+msgstr "Network blocked"
+
+msgid "Network blocked by Kill Switch"
+msgstr "Network blocked by Kill Switch"
+
+msgid "All traffic outside the VPN tunnel is blocked to prevent IP leaks. You can retry the connection or release the firewall block."
+msgstr "All traffic outside the VPN tunnel is blocked to prevent IP leaks. You can retry the connection or release the firewall block."
+
+msgid "Release Block"
+msgstr "Release Block"
+
+msgid "Retry Connection"
+msgstr "Retry Connection"
+
+msgid "Kill Switch block released"
+msgstr "Kill Switch block released"
+
+msgid "Proxy mode: limited protection against WebRTC/UDP leaks"
+msgstr "Proxy mode: limited protection against WebRTC/UDP leaks"
+
+msgid "Details"
+msgstr "Details"
+
+msgid "Enable TUN mode in Settings for full WebRTC/UDP leak protection"
+msgstr "Enable TUN mode in Settings for full WebRTC/UDP leak protection"
+
+msgid "Actions…"
+msgstr "Actions…"
+
+msgid "Leak Protection & Resilience"
+msgstr "Leak Protection & Resilience"
+
+msgid "Prevent IP, DNS, IPv6, and WebRTC leaks and recover automatically after drops"
+msgstr "Prevent IP, DNS, IPv6, and WebRTC leaks and recover automatically after drops"
+
+msgid "Kill Switch (nftables)"
+msgstr "Kill Switch (nftables)"
+
+msgid "Block traffic outside the VPN tunnel on disconnect or crash"
+msgstr "Block traffic outside the VPN tunnel on disconnect or crash"
+
+msgid "Auto-reconnect"
+msgstr "Auto-reconnect"
+
+msgid "Restore VPN automatically after drops or system sleep"
+msgstr "Restore VPN automatically after drops or system sleep"
+
+msgid "IPv6 Handling"
+msgstr "IPv6 Handling"
+
+msgid "Block IPv6 or route it inside the VPN tunnel"
+msgstr "Block IPv6 or route it inside the VPN tunnel"
+
+msgid "Block all IPv6"
+msgstr "Block all IPv6"
+
+msgid "Route via VPN tunnel"
+msgstr "Route via VPN tunnel"
+
+msgid "WebRTC / STUN Protection"
+msgstr "WebRTC / STUN Protection"
+
+msgid "Block STUN/TURN ports when outbound lacks UDP support"
+msgstr "Block STUN/TURN ports when outbound lacks UDP support"
+
+msgid "Automatic"
+msgstr "Automatic"
+
+msgid "Always block"
+msgstr "Always block"
+
+msgid "Off"
+msgstr "Off"
+
+msgid "Direct DNS Resolver"
+msgstr "Direct DNS Resolver"
+
+msgid "Encrypted DoH resolver for direct country domains"
+msgstr "Encrypted DoH resolver for direct country domains"
+
+msgid "Cloudflare (DoH)"
+msgstr "Cloudflare (DoH)"
+
+msgid "Google (DoH)"
+msgstr "Google (DoH)"
+
+msgid "Quad9 (DoH)"
+msgstr "Quad9 (DoH)"
+
+msgid "AdGuard (DoH)"
+msgstr "AdGuard (DoH)"
+
+msgid "Yandex (DoH)"
+msgstr "Yandex (DoH)"
+
+msgid "System DNS"
+msgstr "System DNS"

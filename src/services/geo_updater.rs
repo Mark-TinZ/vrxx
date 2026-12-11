@@ -35,6 +35,100 @@ pub fn get_geodata_dir() -> PathBuf {
         .join("geodata")
 }
 
+/// Возвращает список требуемых `.srs` файлов `(file_name, primary_url, fallback_url)`
+/// на основе выбранных стран (`direct_countries`), legacy-флагов и базовых наборов.
+pub fn collect_required_srs_files(
+    settings: &crate::settings::AppSettings,
+) -> Vec<(&'static str, &'static str, String)> {
+    let mut result: Vec<(&'static str, &'static str, String)> = Vec::new();
+    let mut push_unique = |name: &'static str, primary: &'static str, fallback: String| {
+        if !result.iter().any(|(existing, _, _)| *existing == name) {
+            result.push((name, primary, fallback));
+        }
+    };
+
+    push_unique(
+        "geosite-google.srs",
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/google.srs",
+        "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/google.srs"
+            .to_string(),
+    );
+    push_unique(
+        "geoip-private.srs",
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs",
+        "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/private.srs"
+            .to_string(),
+    );
+
+    if settings.enable_routing {
+        for code in &settings.direct_countries {
+            if let Some(spec) = crate::domain::singbox_config::lookup_country_srs(code) {
+                let gs_fallback = spec.geosite_url.replace(
+                    "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/",
+                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/",
+                );
+                let gi_fallback = spec.geoip_url.replace(
+                    "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/",
+                    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/",
+                );
+                push_unique(spec.geosite_file, spec.geosite_url, gs_fallback);
+                push_unique(spec.geoip_file, spec.geoip_url, gi_fallback);
+            }
+        }
+
+        let legacy_checks = [
+            (settings.route_ru || settings.route_ru_sites, true, "ru"),
+            (settings.route_ru || settings.route_ru_ips, false, "ru"),
+            (settings.route_cn || settings.route_cn_sites, true, "cn"),
+            (settings.route_cn || settings.route_cn_ips, false, "cn"),
+            (settings.route_ir || settings.route_ir_sites, true, "ir"),
+            (settings.route_ir || settings.route_ir_ips, false, "ir"),
+        ];
+        for (enabled, is_site, code) in legacy_checks {
+            if enabled {
+                if let Some(spec) = crate::domain::singbox_config::lookup_country_srs(code) {
+                    let (file, url) = if is_site {
+                        (spec.geosite_file, spec.geosite_url)
+                    } else {
+                        (spec.geoip_file, spec.geoip_url)
+                    };
+                    let fallback = url.replace(
+                        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/",
+                        "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/",
+                    );
+                    push_unique(file, url, fallback);
+                }
+            }
+        }
+
+        if settings.route_cn {
+            push_unique(
+                "geosite-geolocation-not-cn.srs",
+                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/geolocation-!cn.srs",
+                "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/geolocation-!cn.srs".to_string(),
+            );
+        }
+
+        if settings.route_antifilter {
+            push_unique(
+                "geosite-antifilter.srs",
+                "https://github.com/savely-krasovsky/antizapret-sing-box/releases/latest/download/antizapret.srs",
+                "https://cdn.jsdelivr.net/gh/legiz-ru/sb-rule-sets@release/antifilter.srs".to_string(),
+            );
+        }
+    }
+
+    if settings.block_ads {
+        push_unique(
+            "geosite-ads.srs",
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ads-all.srs",
+            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/category-ads-all.srs".to_string(),
+        );
+    }
+
+    result
+}
+
 /// Главная функция обновления баз гео-маршрутизации (GeoIP и GeoSite) в формате `.srs`.
 ///
 /// # Аргументы
@@ -44,91 +138,28 @@ pub async fn update_geo_databases(
     force: bool,
     progress_tx: Option<async_channel::Sender<f64>>,
 ) -> Result<()> {
+    update_geo_databases_via_proxy(force, None, progress_tx).await
+}
+
+/// Обновляет базы гео-маршрутизации `.srs` (при наличии `proxy_url` — строго через туннель).
+pub async fn update_geo_databases_via_proxy(
+    force: bool,
+    proxy_url: Option<&str>,
+    progress_tx: Option<async_channel::Sender<f64>>,
+) -> Result<()> {
     let geo_dir = get_geodata_dir();
     fs::create_dir_all(&geo_dir)?;
 
     let settings = crate::settings::SettingsManager::new().load();
+    let files_to_download = collect_required_srs_files(&settings);
 
-    // Список ресурсов SRS: локальное имя без коллизий, основной URL и резервный URL, флаг необходимости
-    let all_files = [
-        (
-            "geosite-google.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/google.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/google.srs",
-            true, // Всегда требуется для обхода критических сервисов Google
-        ),
-        (
-            "geoip-private.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/private.srs",
-            true, // Всегда требуется для локальных сетей
-        ),
-        (
-            "geosite-ru.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ru.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/category-ru.srs",
-            settings.enable_routing && (settings.route_ru || settings.route_ru_sites),
-        ),
-        (
-            "geoip-ru.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ru.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/ru.srs",
-            settings.enable_routing && (settings.route_ru || settings.route_ru_ips),
-        ),
-        (
-            "geosite-cn.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs",
-            settings.enable_routing && (settings.route_cn || settings.route_cn_sites),
-        ),
-        (
-            "geoip-cn.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs",
-            settings.enable_routing && (settings.route_cn || settings.route_cn_ips),
-        ),
-        (
-            "geosite-geolocation-not-cn.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/geolocation-!cn.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/geolocation-!cn.srs",
-            settings.enable_routing && settings.route_cn,
-        ),
-        (
-            "geosite-ir.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ir.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/category-ir.srs",
-            settings.enable_routing && (settings.route_ir || settings.route_ir_sites),
-        ),
-        (
-            "geoip-ir.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ir.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/ir.srs",
-            settings.enable_routing && (settings.route_ir || settings.route_ir_ips),
-        ),
-        (
-            "geosite-antifilter.srs",
-            "https://github.com/savely-krasovsky/antizapret-sing-box/releases/latest/download/antizapret.srs",
-            "https://cdn.jsdelivr.net/gh/legiz-ru/sb-rule-sets@release/antifilter.srs",
-            settings.enable_routing && settings.route_antifilter,
-        ),
-        (
-            "geosite-ads.srs",
-            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ads-all.srs",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/category-ads-all.srs",
-            settings.block_ads,
-        ),
-    ];
-
-    let files_to_download: Vec<_> = all_files
-        .into_iter()
-        .filter(|(_, _, _, is_needed)| *is_needed)
-        .map(|(name, p, f, _)| (name, p, f))
-        .collect();
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_default();
+    let mut client_builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
+    if let Some(p_url) = proxy_url {
+        if let Ok(proxy) = reqwest::Proxy::all(p_url) {
+            client_builder = client_builder.proxy(proxy);
+        }
+    }
+    let client = client_builder.build().unwrap_or_default();
     let total_files = files_to_download.len();
     if total_files == 0 {
         if let Some(ref tx) = progress_tx {
@@ -180,7 +211,7 @@ pub async fn update_geo_databases(
                     "Primary source unavailable for {}. Trying fallback CDN...",
                     filename
                 );
-                if let Ok(res) = client.get(fallback_url).send().await {
+                if let Ok(res) = client.get(&fallback_url).send().await {
                     if res.status().is_success() {
                         if let Ok(bytes) = res.bytes().await {
                             if save_file_safely(&file_path, &bytes).is_ok() {
@@ -213,22 +244,26 @@ pub async fn update_geo_databases(
     Ok(())
 }
 
-/// Сохраняет файл на диск с безопасным установлением прав доступа.
-fn save_file_safely(path: &PathBuf, bytes: &[u8]) -> Result<()> {
+/// Атомарно сохраняет файл на диск (`.tmp` → `rename`) с безопасными правами доступа `0o600`.
+fn save_file_safely(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let tmp_path = path.with_extension("srs.tmp");
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).write(true).truncate(true).mode(0o600);
-        let mut file = opts.open(path)?;
+        let mut file = opts.open(&tmp_path)?;
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         file.write_all(bytes)?;
+        file.sync_all()?;
     }
     #[cfg(not(unix))]
     {
-        let mut file = fs::File::create(path)?;
+        let mut file = fs::File::create(&tmp_path)?;
         file.write_all(bytes)?;
+        file.sync_all()?;
     }
+    fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
@@ -335,5 +370,19 @@ mod tests {
         let _ = stale; // bool check
         let status = get_geo_status();
         assert!(!status.is_empty());
+    }
+
+    #[test]
+    fn test_collect_required_srs_files_for_direct_countries() {
+        let mut settings = crate::settings::AppSettings::new();
+        settings.direct_countries = vec!["ru".to_string(), "ir".to_string(), "kz".to_string()];
+        let files = collect_required_srs_files(&settings);
+        let names: Vec<&str> = files.iter().map(|(n, _, _)| *n).collect();
+        assert!(names.contains(&"geosite-ru.srs"));
+        assert!(names.contains(&"geoip-ru.srs"));
+        assert!(names.contains(&"geosite-ir.srs"));
+        assert!(names.contains(&"geoip-ir.srs"));
+        assert!(names.contains(&"geosite-kz.srs"));
+        assert!(names.contains(&"geoip-kz.srs"));
     }
 }

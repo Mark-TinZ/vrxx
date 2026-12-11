@@ -15,17 +15,19 @@
 //! - [`api`]: HTTP REST API и Server-Sent Events (SSE) эндпоинты (на `/run/vrxx/daemon.sock`)
 //! - [`auth`]: Аутентификация вызывающих процессов через `SO_PEERCRED` и `systemd-logind`
 //! - [`core`]: Менеджер процесса ядра `sing-box` ([`core::ProxyManager`]), парсинг логов и мониторинг
-//! - [`network`]: Управление виртуальным сетевым интерфейсом TUN (`vrxx-tun`), таблицами маршрутизации Netlink
-//! - [`dns`]: Настройка и защита DNS через `systemd-resolved` (D-Bus `org.freedesktop.resolve1`)
+//! - [`killswitch`]: Системный Kill Switch на базе `nftables` (`inet vrxx_killswitch`)
+//! - [`network`]: Процедуры самовосстановления сети (`self_heal`) и сброс системного прокси GNOME
+//! - [`supervisor`]: Автопереподключение с backoff, health-check и мониторинг сна (`PrepareForSleep`)
 //! - [`events`]: Шина широковещательных событий [`events::EventManager`] и кольцевой буфер логов
 //! - [`updater`]: Обнаружение исполняемых файлов сетевого ядра в системе
 
 pub mod api;
 pub mod auth;
 pub mod core;
-pub mod dns;
 pub mod events;
+pub mod killswitch;
 pub mod network;
+pub mod supervisor;
 pub mod updater;
 
 pub use core::StartProxyRequest;
@@ -112,10 +114,14 @@ pub async fn run_with_manager(event_manager: Arc<events::EventManager>) -> anyho
     // RAII guard для очистки сокета при выходе
     let _cleaner = SocketCleaner(socket_path.clone());
 
-    // 4. Инициализируем менеджер прокси и API
+    // 4. Инициализируем менеджер прокси, восстанавливаем Kill Switch (если был armed) и API
     let proxy_manager = Arc::new(core::ProxyManager::new(event_manager.clone()));
+    if let Err(e) = proxy_manager.kill_switch().reconcile_on_startup().await {
+        tracing::warn!("Kill switch startup reconciliation warning: {}", e);
+    }
+
     let state = Arc::new(api::ApiState {
-        proxy_manager,
+        proxy_manager: proxy_manager.clone(),
         event_manager,
     });
     let app = api::create_router(state);
@@ -140,9 +146,26 @@ pub async fn run_with_manager(event_manager: Arc<events::EventManager>) -> anyho
         }
     };
 
+    let pm_for_sleep = proxy_manager.clone();
+    let sleep_monitor = supervisor::spawn_sleep_monitor(move || {
+        let pm = pm_for_sleep.clone();
+        async move {
+            pm.handle_system_resume().await;
+        }
+    });
+
     axum::serve(listener, make_service)
         .with_graceful_shutdown(shutdown_signal)
         .await?;
+
+    sleep_monitor.abort();
+
+    if let Err(e) = proxy_manager
+        .stop_proxy_with_reason(crate::protocol::ReleaseReason::ServiceStop)
+        .await
+    {
+        tracing::warn!("Failed to stop proxy cleanly on daemon shutdown: {}", e);
+    }
 
     tracing::info!("VRXX daemon server stopped gracefully");
     Ok(())

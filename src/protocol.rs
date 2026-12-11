@@ -69,7 +69,64 @@ pub enum DaemonStatus {
     Connecting,
     Connected,
     Disconnecting,
+    Reconnecting {
+        attempt: u32,
+        next_retry_in: u64,
+    },
+    Blocked,
     Error,
+}
+
+/// Причина снятия блокировки Kill Switch.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseReason {
+    UserRequested,
+    ServiceStop,
+    EmergencyOverride,
+    StartupCleanup,
+}
+
+/// Уровень защиты туннеля по результатам самопроверки.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProtectionLevel {
+    #[default]
+    Unknown,
+    Checking,
+    Protected,
+    Unverified,
+    Warning,
+}
+
+/// Результат самопроверки защиты после подключения (без сохранения реального IP на диск).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct ProtectionStatus {
+    #[serde(default)]
+    pub level: ProtectionLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_city: Option<String>,
+    #[serde(default)]
+    pub kill_switch_engaged: bool,
+    #[serde(default)]
+    pub tun_mode: bool,
+}
+
+/// Состояние системного Kill Switch на базе nftables.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct KillSwitchState {
+    #[serde(default)]
+    pub engaged: bool,
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default)]
+    pub nft_available: bool,
+    #[serde(default)]
+    pub dropped_packets: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_release_reason: Option<ReleaseReason>,
 }
 
 impl DaemonStatus {
@@ -79,6 +136,8 @@ impl DaemonStatus {
             Self::Connecting => "connecting",
             Self::Connected => "connected",
             Self::Disconnecting => "disconnecting",
+            Self::Reconnecting { .. } => "reconnecting",
+            Self::Blocked => "blocked",
             Self::Error => "error",
         }
     }
@@ -91,6 +150,14 @@ impl std::fmt::Display for DaemonStatus {
             Self::Connecting => write!(f, "Connecting"),
             Self::Connected => write!(f, "Connected"),
             Self::Disconnecting => write!(f, "Disconnecting"),
+            Self::Reconnecting {
+                attempt,
+                next_retry_in,
+            } => write!(
+                f,
+                "Reconnecting (attempt {attempt}, retry in {next_retry_in}s)"
+            ),
+            Self::Blocked => write!(f, "Blocked"),
             Self::Error => write!(f, "Error"),
         }
     }
@@ -104,6 +171,11 @@ impl std::str::FromStr for DaemonStatus {
             "connecting" => Ok(Self::Connecting),
             "connected" => Ok(Self::Connected),
             "disconnecting" => Ok(Self::Disconnecting),
+            "reconnecting" => Ok(Self::Reconnecting {
+                attempt: 1,
+                next_retry_in: 1,
+            }),
+            "blocked" => Ok(Self::Blocked),
             "error" => Ok(Self::Error),
             other => Err(format!("Unknown daemon status: '{other}'")),
         }
@@ -204,6 +276,12 @@ impl From<&str> for DomainStrategy {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RoutingMode {
+    /// Полная защита: весь трафик и DNS идут через туннель (без странового split tunneling)
+    Full,
+    /// Умная маршрутизация: выбранные страны идут напрямую через быстрые SRS и шифрованный DoH
+    Smart,
+    /// Совместимость: split tunneling + системный `local-dns` для прямых доменов
+    Compat,
     #[default]
     Bypass,
     Proxy,
@@ -212,6 +290,9 @@ pub enum RoutingMode {
 impl RoutingMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Full => "full",
+            Self::Smart => "smart",
+            Self::Compat => "compat",
             Self::Bypass => "bypass",
             Self::Proxy => "proxy",
         }
@@ -220,9 +301,51 @@ impl RoutingMode {
 
 impl From<&str> for RoutingMode {
     fn from(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
+        match s.trim().to_lowercase().as_str() {
+            "full" => Self::Full,
+            "smart" => Self::Smart,
+            "compat" => Self::Compat,
             "proxy" => Self::Proxy,
             _ => Self::Bypass,
+        }
+    }
+}
+
+/// Пресет шифрованного DNS для прямых доменов в режиме умной маршрутизации.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectDnsPreset {
+    #[default]
+    Cloudflare,
+    Google,
+    Quad9,
+    Adguard,
+    Yandex,
+    System,
+}
+
+impl DirectDnsPreset {
+    pub fn doh_server_ip(&self) -> Option<&'static str> {
+        match self {
+            Self::Cloudflare => Some("1.1.1.1"),
+            Self::Google => Some("8.8.8.8"),
+            Self::Quad9 => Some("9.9.9.9"),
+            Self::Adguard => Some("94.140.14.14"),
+            Self::Yandex => Some("77.88.8.8"),
+            Self::System => None,
+        }
+    }
+}
+
+impl From<&str> for DirectDnsPreset {
+    fn from(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "google" => Self::Google,
+            "quad9" => Self::Quad9,
+            "adguard" => Self::Adguard,
+            "yandex" => Self::Yandex,
+            "system" | "local" => Self::System,
+            _ => Self::Cloudflare,
         }
     }
 }
@@ -256,12 +379,74 @@ fn default_mux_concurrency() -> i32 {
 fn default_true() -> bool {
     true
 }
+fn default_max_reconnect_attempts() -> u32 {
+    10
+}
+fn default_health_check_interval_secs() -> u32 {
+    15
+}
+fn default_health_check_urls() -> Vec<String> {
+    vec![
+        "https://www.gstatic.com/generate_204".to_string(),
+        "https://cp.cloudflare.com/".to_string(),
+    ]
+}
+
+/// Режим обработки IPv6-трафика.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Ipv6Mode {
+    #[default]
+    Block,
+    Tunnel,
+}
+
+impl From<&str> for Ipv6Mode {
+    fn from(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "tunnel" => Self::Tunnel,
+            _ => Self::Block,
+        }
+    }
+}
+
+/// Политика блокировки STUN/TURN для предотвращения WebRTC-утечек.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockStunMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl From<&str> for BlockStunMode {
+    fn from(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "on" | "true" => Self::On,
+            "off" | "false" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
 
 /// Строго типизированные параметры конфигурации, передаваемые клиентом в демон.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct DaemonConfigOptions {
     #[serde(default)]
     pub tun_mode: bool,
+    #[serde(default)]
+    pub kill_switch: bool,
+    #[serde(default)]
+    pub kill_switch_persistent: bool,
+    #[serde(default)]
+    pub auto_reconnect: bool,
+    #[serde(default = "default_max_reconnect_attempts")]
+    pub max_reconnect_attempts: u32,
+    #[serde(default = "default_health_check_interval_secs")]
+    pub health_check_interval_secs: u32,
+    #[serde(default = "default_health_check_urls")]
+    pub health_check_urls: Vec<String>,
     #[serde(default = "default_socks_port")]
     pub socks_port: u16,
     #[serde(default = "default_http_port")]
@@ -285,6 +470,12 @@ pub struct DaemonConfigOptions {
     #[serde(default)]
     pub disable_ipv6: bool,
     #[serde(default)]
+    pub ipv6_mode: Ipv6Mode,
+    #[serde(default)]
+    pub block_stun: BlockStunMode,
+    #[serde(default)]
+    pub protection_check: bool,
+    #[serde(default)]
     pub enable_fake_dns: bool,
     #[serde(default)]
     pub domain_strategy: DomainStrategy,
@@ -307,6 +498,10 @@ pub struct DaemonConfigOptions {
     #[serde(default)]
     pub route_antifilter: bool,
     #[serde(default)]
+    pub direct_countries: Vec<String>,
+    #[serde(default)]
+    pub direct_dns: DirectDnsPreset,
+    #[serde(default)]
     pub routing_rules: Vec<RoutingRule>,
     #[serde(default)]
     pub log_level: LogLevel,
@@ -316,6 +511,12 @@ impl Default for DaemonConfigOptions {
     fn default() -> Self {
         Self {
             tun_mode: false,
+            kill_switch: false,
+            kill_switch_persistent: false,
+            auto_reconnect: false,
+            max_reconnect_attempts: default_max_reconnect_attempts(),
+            health_check_interval_secs: default_health_check_interval_secs(),
+            health_check_urls: default_health_check_urls(),
             socks_port: default_socks_port(),
             http_port: default_http_port(),
             allow_lan: false,
@@ -327,6 +528,9 @@ impl Default for DaemonConfigOptions {
             block_ads: false,
             bypass_lan: true,
             disable_ipv6: false,
+            ipv6_mode: Ipv6Mode::Block,
+            block_stun: BlockStunMode::Auto,
+            protection_check: false,
             enable_fake_dns: false,
             domain_strategy: DomainStrategy::AsIs,
             routing_mode: RoutingMode::Bypass,
@@ -338,6 +542,8 @@ impl Default for DaemonConfigOptions {
             route_ir_sites: false,
             route_ir_ips: false,
             route_antifilter: false,
+            direct_countries: Vec::new(),
+            direct_dns: DirectDnsPreset::Cloudflare,
             routing_rules: Vec::new(),
             log_level: LogLevel::Info,
         }
@@ -400,6 +606,12 @@ impl From<&AppSettings> for DaemonConfigOptions {
 
         Self {
             tun_mode: s.tun_mode,
+            kill_switch: s.kill_switch,
+            kill_switch_persistent: s.kill_switch_persistent,
+            auto_reconnect: s.auto_reconnect,
+            max_reconnect_attempts: s.max_reconnect_attempts,
+            health_check_interval_secs: s.health_check_interval_secs,
+            health_check_urls: s.health_check_urls.clone(),
             socks_port: s.socks_port,
             http_port: s.http_port,
             allow_lan: s.allow_lan,
@@ -411,6 +623,9 @@ impl From<&AppSettings> for DaemonConfigOptions {
             block_ads: s.block_ads,
             bypass_lan: s.bypass_lan,
             disable_ipv6: s.disable_ipv6,
+            ipv6_mode: Ipv6Mode::from(s.ipv6_mode.as_str()),
+            block_stun: BlockStunMode::from(s.block_stun.as_str()),
+            protection_check: s.protection_check,
             enable_fake_dns: s.enable_fake_dns,
             domain_strategy: DomainStrategy::from(s.domain_strategy.as_str()),
             routing_mode: RoutingMode::from(s.routing_mode.as_str()),
@@ -422,6 +637,8 @@ impl From<&AppSettings> for DaemonConfigOptions {
             route_ir_sites: s.route_ir_sites,
             route_ir_ips: s.route_ir_ips,
             route_antifilter: s.route_antifilter,
+            direct_countries: s.direct_countries.clone(),
+            direct_dns: DirectDnsPreset::from(s.direct_dns.as_str()),
             routing_rules: s.routing_rules.clone(),
             log_level: LogLevel::from(s.log_level.as_str()),
         }
@@ -562,5 +779,42 @@ impl ProtocolSettings {
             Self::Socks(_) => "SOCKS",
             Self::Http(_) => "HTTP",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_daemon_status_reconnecting_and_blocked_serde() {
+        let reconnecting = DaemonStatus::Reconnecting {
+            attempt: 3,
+            next_retry_in: 8,
+        };
+        let json = serde_json::to_string(&reconnecting).unwrap();
+        let parsed: DaemonStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, reconnecting);
+        assert_eq!(parsed.as_str(), "reconnecting");
+
+        let blocked = DaemonStatus::Blocked;
+        let json_blocked = serde_json::to_string(&blocked).unwrap();
+        assert_eq!(json_blocked, "\"blocked\"");
+        let parsed_blocked: DaemonStatus = serde_json::from_str(&json_blocked).unwrap();
+        assert_eq!(parsed_blocked, DaemonStatus::Blocked);
+    }
+
+    #[test]
+    fn test_protection_status_serde() {
+        let st = ProtectionStatus {
+            level: ProtectionLevel::Protected,
+            egress_country: Some("DE".to_string()),
+            egress_city: Some("Frankfurt".to_string()),
+            kill_switch_engaged: true,
+            tun_mode: true,
+        };
+        let json = serde_json::to_string(&st).unwrap();
+        let parsed: ProtectionStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, st);
     }
 }

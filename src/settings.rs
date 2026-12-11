@@ -120,9 +120,15 @@ pub struct VpnKeyData {
     pub group: String,
 }
 
+/// Актуальная версия схемы настроек `AppSettings`.
+pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+
 /// Глобальные настройки приложения VRXX.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct AppSettings {
+    /// Версия схемы настроек для безопасных однократных миграций
+    #[serde(default = "default_legacy_settings_version")]
+    pub settings_version: u32,
     /// Цветовая схема интерфейса ("default", "force-light", "force-dark")
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -133,7 +139,7 @@ pub struct AppSettings {
     #[serde(default = "default_core")]
     pub core: String,
     /// Режим TUN (прозрачная системная виртуальная сетевая карта)
-    #[serde(default)]
+    #[serde(default = "default_tun_mode")]
     pub tun_mode: bool,
 
     // --- Общие параметры приложения ---
@@ -270,9 +276,42 @@ pub struct AppSettings {
     #[serde(default = "default_geodata_update_interval_days")]
     pub geodata_update_interval_days: u32,
 
-    /// Принудительно отключить IPv6
+    /// Принудительно отключить IPv6 (legacy, синхронизируется с `ipv6_mode`)
     #[serde(default = "default_disable_ipv6")]
     pub disable_ipv6: bool,
+    /// Системный Kill Switch на базе nftables
+    #[serde(default = "default_kill_switch")]
+    pub kill_switch: bool,
+    /// Сохранять блокировку Kill Switch при перезапуске демона и перезагрузке
+    #[serde(default = "default_kill_switch_persistent")]
+    pub kill_switch_persistent: bool,
+    /// Автоматическое переподключение при обрыве/падении ядра
+    #[serde(default = "default_auto_reconnect")]
+    pub auto_reconnect: bool,
+    /// Максимальное число попыток автопереподключения до блокировки
+    #[serde(default = "default_max_reconnect_attempts")]
+    pub max_reconnect_attempts: u32,
+    /// Интервал сквозного health-check через туннель (в секундах)
+    #[serde(default = "default_health_check_interval_secs")]
+    pub health_check_interval_secs: u32,
+    /// URL-адреса для проверки сквозной связности туннеля
+    #[serde(default = "default_health_check_urls")]
+    pub health_check_urls: Vec<String>,
+    /// Режим обработки IPv6 ("block" | "tunnel")
+    #[serde(default = "default_ipv6_mode")]
+    pub ipv6_mode: String,
+    /// Политика блокировки STUN/TURN для защиты от WebRTC-утечек ("auto" | "on" | "off")
+    #[serde(default = "default_block_stun")]
+    pub block_stun: String,
+    /// Автоматическая самопроверка защиты туннеля после подключения
+    #[serde(default = "default_protection_check")]
+    pub protection_check: bool,
+    /// Список кодов стран (ISO-3166), направляемых напрямую в режиме умной маршрутизации
+    #[serde(default)]
+    pub direct_countries: Vec<String>,
+    /// Пресет шифрованного DNS для прямых доменов ("cloudflare", "google", "quad9", "adguard", "yandex", "system")
+    #[serde(default = "default_direct_dns")]
+    pub direct_dns: String,
     /// Список пользовательских правил маршрутизации
     #[serde(default)]
     pub routing_rules: Vec<RoutingRule>,
@@ -285,6 +324,45 @@ pub struct AppSettings {
 }
 
 // Функции значений по умолчанию для serde
+fn default_direct_dns() -> String {
+    "cloudflare".to_string()
+}
+fn default_legacy_settings_version() -> u32 {
+    1
+}
+fn default_tun_mode() -> bool {
+    true
+}
+fn default_kill_switch() -> bool {
+    true
+}
+fn default_kill_switch_persistent() -> bool {
+    true
+}
+fn default_auto_reconnect() -> bool {
+    true
+}
+fn default_max_reconnect_attempts() -> u32 {
+    10
+}
+fn default_health_check_interval_secs() -> u32 {
+    15
+}
+fn default_health_check_urls() -> Vec<String> {
+    vec![
+        "https://www.gstatic.com/generate_204".to_string(),
+        "https://cp.cloudflare.com/".to_string(),
+    ]
+}
+fn default_ipv6_mode() -> String {
+    "block".to_string()
+}
+fn default_block_stun() -> String {
+    "auto".to_string()
+}
+fn default_protection_check() -> bool {
+    true
+}
 fn default_theme() -> String {
     "default".to_string()
 }
@@ -386,10 +464,11 @@ impl AppSettings {
     /// Создает новый экземпляр настроек с параметрами по умолчанию.
     pub fn new() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             theme: "default".to_string(),
             language: default_language(),
             core: default_core(),
-            tun_mode: false,
+            tun_mode: default_tun_mode(),
             autostart: default_autostart(),
             connect_on_startup: default_connect_startup(),
             notifications: default_notifications(),
@@ -432,6 +511,17 @@ impl AppSettings {
             auto_update_geodata: default_auto_update_geodata(),
             geodata_update_interval_days: default_geodata_update_interval_days(),
             disable_ipv6: default_disable_ipv6(),
+            kill_switch: default_kill_switch(),
+            kill_switch_persistent: default_kill_switch_persistent(),
+            auto_reconnect: default_auto_reconnect(),
+            max_reconnect_attempts: default_max_reconnect_attempts(),
+            health_check_interval_secs: default_health_check_interval_secs(),
+            health_check_urls: default_health_check_urls(),
+            ipv6_mode: default_ipv6_mode(),
+            block_stun: default_block_stun(),
+            protection_check: default_protection_check(),
+            direct_countries: Vec::new(),
+            direct_dns: default_direct_dns(),
             groups: Vec::new(),
             subscriptions: Vec::new(),
         }
@@ -590,6 +680,25 @@ impl SettingsManager {
         if settings.route_ir && !settings.route_ir_sites && !settings.route_ir_ips {
             settings.route_ir_sites = true;
             settings.route_ir_ips = true;
+        }
+        if settings.settings_version < CURRENT_SETTINGS_VERSION {
+            settings.ipv6_mode = if settings.disable_ipv6 {
+                "block".to_string()
+            } else {
+                "tunnel".to_string()
+            };
+            if settings.direct_countries.is_empty() {
+                if settings.route_ru || settings.route_ru_sites || settings.route_ru_ips {
+                    settings.direct_countries.push("ru".to_string());
+                }
+                if settings.route_cn || settings.route_cn_sites || settings.route_cn_ips {
+                    settings.direct_countries.push("cn".to_string());
+                }
+                if settings.route_ir || settings.route_ir_sites || settings.route_ir_ips {
+                    settings.direct_countries.push("ir".to_string());
+                }
+            }
+            settings.settings_version = CURRENT_SETTINGS_VERSION;
         }
     }
 
@@ -1093,5 +1202,58 @@ mod tests {
             let mode = fs::metadata(&data_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn test_new_settings_have_secure_defaults() {
+        let s = AppSettings::new();
+        assert_eq!(s.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(s.tun_mode);
+        assert!(s.kill_switch);
+        assert!(s.kill_switch_persistent);
+        assert!(s.auto_reconnect);
+        assert_eq!(s.max_reconnect_attempts, 10);
+        assert_eq!(s.health_check_interval_secs, 15);
+        assert_eq!(s.health_check_urls.len(), 2);
+        assert_eq!(s.ipv6_mode, "block");
+        assert_eq!(s.block_stun, "auto");
+        assert!(s.disable_ipv6);
+    }
+
+    #[test]
+    fn test_legacy_settings_json_migration_preserves_explicit_proxy_mode() {
+        let legacy_json = r#"{
+            "tun_mode": false,
+            "disable_ipv6": false
+        }"#;
+        let mut settings: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(settings.settings_version, 1);
+        assert!(!settings.tun_mode);
+
+        let manager = SettingsManager::new();
+        manager.migrate_legacy_rules(&mut settings);
+
+        assert_eq!(settings.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(
+            !settings.tun_mode,
+            "Явный выбор режима прокси должен сохраниться"
+        );
+        assert_eq!(settings.ipv6_mode, "tunnel");
+        assert!(settings.kill_switch);
+        assert!(settings.auto_reconnect);
+    }
+
+    #[test]
+    fn test_legacy_settings_json_without_tun_mode_defaults_to_tun() {
+        let legacy_json = r#"{
+            "theme": "force-dark"
+        }"#;
+        let mut settings: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        let manager = SettingsManager::new();
+        manager.migrate_legacy_rules(&mut settings);
+
+        assert_eq!(settings.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(settings.tun_mode);
+        assert_eq!(settings.ipv6_mode, "block");
     }
 }

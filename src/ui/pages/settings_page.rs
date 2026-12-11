@@ -48,6 +48,11 @@ pub struct SettingsSnapshot {
     auto_ping_interval: u32,
     auto_update_geodata: bool,
     geodata_update_interval_days: u32,
+    kill_switch: bool,
+    auto_reconnect: bool,
+    ipv6_mode: u32,
+    block_stun: u32,
+    direct_dns: u32,
 }
 
 mod imp {
@@ -111,6 +116,16 @@ mod imp {
         pub auto_ping_on_startup_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub auto_ping_interval_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub kill_switch_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub auto_reconnect_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub ipv6_mode_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub block_stun_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub direct_dns_row: TemplateChild<adw::ComboRow>,
 
         pub snapshot: RefCell<Option<SettingsSnapshot>>,
         pub has_changes: RefCell<bool>,
@@ -207,6 +222,11 @@ impl VrxxSettingsPage {
                 3 => 30,
                 _ => 7,
             },
+            kill_switch: imp.kill_switch_row.is_active(),
+            auto_reconnect: imp.auto_reconnect_row.is_active(),
+            ipv6_mode: imp.ipv6_mode_row.selected(),
+            block_stun: imp.block_stun_row.selected(),
+            direct_dns: imp.direct_dns_row.selected(),
         }
     }
 
@@ -293,6 +313,26 @@ impl VrxxSettingsPage {
 
         s.auto_update_geodata = current.auto_update_geodata;
         s.geodata_update_interval_days = current.geodata_update_interval_days;
+        s.kill_switch = current.kill_switch;
+        s.auto_reconnect = current.auto_reconnect;
+        s.ipv6_mode = match current.ipv6_mode {
+            1 => "tunnel".to_string(),
+            _ => "block".to_string(),
+        };
+        s.disable_ipv6 = s.ipv6_mode == "block";
+        s.block_stun = match current.block_stun {
+            1 => "on".to_string(),
+            2 => "off".to_string(),
+            _ => "auto".to_string(),
+        };
+        s.direct_dns = match current.direct_dns {
+            1 => "google".to_string(),
+            2 => "quad9".to_string(),
+            3 => "adguard".to_string(),
+            4 => "yandex".to_string(),
+            5 => "system".to_string(),
+            _ => "cloudflare".to_string(),
+        };
 
         manager.save(&s);
 
@@ -399,6 +439,11 @@ impl VrxxSettingsPage {
             imp.geo_interval_row.set_selected(geo_interval_idx);
             imp.geo_interval_row
                 .set_sensitive(snapshot.auto_update_geodata);
+            imp.kill_switch_row.set_active(snapshot.kill_switch);
+            imp.auto_reconnect_row.set_active(snapshot.auto_reconnect);
+            imp.ipv6_mode_row.set_selected(snapshot.ipv6_mode);
+            imp.block_stun_row.set_selected(snapshot.block_stun);
+            imp.direct_dns_row.set_selected(snapshot.direct_dns);
 
             *imp.is_initializing.borrow_mut() = false;
             *imp.has_changes.borrow_mut() = false;
@@ -479,6 +524,26 @@ impl VrxxSettingsPage {
         imp.geo_interval_row
             .set_sensitive(settings.auto_update_geodata);
 
+        imp.kill_switch_row.set_active(settings.kill_switch);
+        imp.auto_reconnect_row.set_active(settings.auto_reconnect);
+        imp.ipv6_mode_row
+            .set_selected(if settings.ipv6_mode == "tunnel" { 1 } else { 0 });
+        imp.block_stun_row
+            .set_selected(match settings.block_stun.as_str() {
+                "on" => 1,
+                "off" => 2,
+                _ => 0,
+            });
+        imp.direct_dns_row
+            .set_selected(match settings.direct_dns.as_str() {
+                "google" => 1,
+                "quad9" => 2,
+                "adguard" => 3,
+                "yandex" => 4,
+                "system" => 5,
+                _ => 0,
+            });
+
         self.update_core_info(None);
         self.refresh_geo_status();
 
@@ -525,6 +590,20 @@ impl VrxxSettingsPage {
         connect_switch(&imp.enable_fragment_row, self);
         connect_switch(&imp.auto_ping_on_startup_row, self);
         connect_switch(&imp.auto_update_geo_row, self);
+        connect_switch(&imp.kill_switch_row, self);
+        connect_switch(&imp.auto_reconnect_row, self);
+
+        let connect_combo = |row: &adw::ComboRow, page: &VrxxSettingsPage| {
+            let p_weak = page.downgrade();
+            row.connect_selected_notify(move |_| {
+                if let Some(p) = p_weak.upgrade() {
+                    p.check_changes();
+                }
+            });
+        };
+        connect_combo(&imp.ipv6_mode_row, self);
+        connect_combo(&imp.block_stun_row, self);
+        connect_combo(&imp.direct_dns_row, self);
 
         let p_weak_geo_int = self.downgrade();
         imp.geo_interval_row.connect_selected_notify(move |_| {

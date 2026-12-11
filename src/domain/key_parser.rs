@@ -150,6 +150,26 @@ impl ParsedKey {
 
         Ok(())
     }
+
+    /// Возвращает `true`, если протокол ключа поддерживает передачу UDP-трафика (включая STUN/WebRTC).
+    pub fn supports_udp(&self) -> bool {
+        matches!(
+            self.protocol.trim().to_lowercase().as_str(),
+            "vless"
+                | "vmess"
+                | "trojan"
+                | "hysteria2"
+                | "hy2"
+                | "tuic"
+                | "wireguard"
+                | "wg"
+                | "shadowsocks"
+                | "ss"
+                | "socks"
+                | "socks5"
+                | "socks5h"
+        )
+    }
 }
 
 /// Выполняет разбор универсальной строки ссылки VPN-ключа в структуру [`ParsedKey`].
@@ -808,5 +828,18 @@ mod tests {
             parsed.query_params.get("plugin").map(|s| s.as_str()),
             Some("obfs-local;obfs=http;obfs-host=example.com")
         );
+    }
+
+    #[test]
+    fn test_parsed_key_supports_udp() {
+        let vless = parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#VLESS")
+            .unwrap();
+        assert!(vless.supports_udp());
+
+        let http = parse_vpn_key("http://user:pass@1.2.3.4:8080#HTTP").unwrap();
+        assert!(!http.supports_udp());
+
+        let wg = parse_vpn_key("wireguard://privkey@1.2.3.4:51820?publickey=pubkey#WG").unwrap();
+        assert!(wg.supports_udp());
     }
 }

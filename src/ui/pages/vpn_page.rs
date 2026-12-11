@@ -50,9 +50,12 @@ mod imp {
         pub header_actions_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub btn_add_compact_menu: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub status_banner: TemplateChild<adw::Banner>,
 
         pub model: RefCell<Option<gio::ListStore>>,
         pub action_group: RefCell<Option<gio::SimpleActionGroup>>,
+        pub banner_mode: RefCell<String>,
 
         pub start_time: RefCell<Option<std::time::Instant>>,
         pub last_key_switch: RefCell<Option<std::time::Instant>>,
@@ -74,6 +77,7 @@ mod imp {
         fn class_init(klass: &mut Self::Class) {
             VrxxVpnKeyRow::static_type();
             adw::WindowTitle::static_type();
+            adw::Banner::static_type();
             adw::ExpanderRow::static_type();
             adw::Breakpoint::static_type();
             adw::BreakpointBin::static_type();
@@ -682,6 +686,58 @@ impl VrxxVpnPage {
             }
         });
 
+        // Обработчик кнопки AdwBanner (Blocked / Reconnecting / Proxy warning)
+        let page_weak_banner = self.downgrade();
+        self.imp().status_banner.connect_button_clicked(move |_| {
+            let Some(page) = page_weak_banner.upgrade() else {
+                return;
+            };
+            let mode = page.imp().banner_mode.borrow().clone();
+            match mode.as_str() {
+                "reconnecting" => {
+                    page.disconnect();
+                }
+                "blocked" => {
+                    let dialog = adw::AlertDialog::builder()
+                        .heading(gettext("Network blocked by Kill Switch"))
+                        .body(gettext("All traffic outside the VPN tunnel is blocked to prevent IP leaks. You can retry the connection or release the firewall block."))
+                        .build();
+                    dialog.add_response("cancel", &gettext("Cancel"));
+                    dialog.add_response("release", &gettext("Release Block"));
+                    dialog.add_response("retry", &gettext("Retry Connection"));
+                    dialog.set_default_response(Some("retry"));
+                    dialog.set_response_appearance("retry", adw::ResponseAppearance::Suggested);
+                    dialog.set_response_appearance(
+                        "release",
+                        adw::ResponseAppearance::Destructive,
+                    );
+
+                    let page_weak_dlg = page.downgrade();
+                    if let Some(root) = page.root().and_downcast::<gtk::Window>() {
+                        glib::MainContext::default().spawn_local(async move {
+                            let resp = dialog.choose_future(&root).await;
+                            let client = crate::ipc::DaemonClient::new();
+                            if resp == "retry" {
+                                let _ = client.retry_proxy().await;
+                            } else if resp == "release" {
+                                let _ = client.release_killswitch().await;
+                                if let Some(p) = page_weak_dlg.upgrade() {
+                                    p.imp().status_banner.set_revealed(false);
+                                    p.show_toast(&gettext("Kill Switch block released"));
+                                }
+                            }
+                        });
+                    }
+                }
+                "proxy_warning" => {
+                    page.show_toast(&gettext(
+                        "Enable TUN mode in Settings for full WebRTC/UDP leak protection",
+                    ));
+                }
+                _ => {}
+            }
+        });
+
         // Отслеживание запросов на перезапуск ядра из настроек
         let page_weak_restart = self.downgrade();
         glib::spawn_future_local(async move {
@@ -749,16 +805,93 @@ impl VrxxVpnPage {
 
             let events = client.subscribe_events();
             while let Ok(event) = events.recv().await {
-                if let crate::daemon::DaemonEvent::StatusChanged(status) = event {
-                    if let Some(page) = page_weak.upgrade() {
-                        page.handle_daemon_status_change(status);
-                    } else {
-                        tracing::debug!("VPN page destroyed, terminating daemon event listener");
+                match event {
+                    crate::daemon::DaemonEvent::StatusChanged(status) => {
+                        if let Some(page) = page_weak.upgrade() {
+                            page.handle_daemon_status_change(status);
+                        } else {
+                            tracing::debug!(
+                                "VPN page destroyed, terminating daemon event listener"
+                            );
+                            break;
+                        }
+                    }
+                    crate::daemon::DaemonEvent::Traffic {
+                        down_total,
+                        up_total,
+                        ..
+                    } => {
+                        if let Some(page) = page_weak.upgrade() {
+                            page.handle_daemon_traffic(down_total, up_total);
+                        } else {
+                            tracing::debug!(
+                                "VPN page destroyed, terminating daemon event listener"
+                            );
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Обновляет счётчики переданного трафика из SSE-событий демона (`DaemonEvent::Traffic`).
+    fn handle_daemon_traffic(&self, total_down: u64, total_up: u64) {
+        let imp = self.imp();
+        if !imp.is_connected.get() {
+            return;
+        }
+
+        *imp.bytes_down.borrow_mut() = total_down;
+        *imp.bytes_up.borrow_mut() = total_up;
+
+        let down_str = Self::format_bytes(total_down);
+        let up_str = Self::format_bytes(total_up);
+
+        if let Some(model) = imp.model.borrow().as_ref() {
+            for i in 0..model.n_items() {
+                if let Some(item) = model
+                    .item(i)
+                    .and_then(|obj| obj.downcast::<VpnKeyObject>().ok())
+                {
+                    if item.is_active() {
+                        item.set_traffic_down(down_str.clone());
+                        item.set_traffic_up(up_str.clone());
+
+                        if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
+                            w.update_stats(
+                                &item.time_connected(),
+                                &down_str,
+                                &up_str,
+                                &item.ping(),
+                            );
+                        }
                         break;
                     }
                 }
             }
-        });
+        }
+    }
+
+    fn format_bytes(b: u64) -> String {
+        const TB: f64 = 1_099_511_627_776_f64;
+        const GB: f64 = 1_073_741_824_f64;
+        const MB: f64 = 1_048_576_f64;
+        const KB: f64 = 1_024_f64;
+        let bf = b as f64;
+
+        if bf >= TB {
+            format!("{:.2} TB", bf / TB)
+        } else if bf >= GB {
+            format!("{:.2} GB", bf / GB)
+        } else if bf >= MB {
+            format!("{:.1} MB", bf / MB)
+        } else if bf >= KB {
+            format!("{:.0} KB", bf / KB)
+        } else {
+            format!("{b} B")
+        }
     }
 
     // =========================================================================
@@ -772,6 +905,19 @@ impl VrxxVpnPage {
 
         match status {
             DaemonStatus::Connected => {
+                let s = crate::settings::SettingsManager::new().load();
+                if !s.tun_mode {
+                    *imp.banner_mode.borrow_mut() = "proxy_warning".to_string();
+                    imp.status_banner.set_title(&gettext(
+                        "Proxy mode: limited protection against WebRTC/UDP leaks",
+                    ));
+                    imp.status_banner
+                        .set_button_label(Some(&gettext("Details")));
+                    imp.status_banner.set_revealed(true);
+                } else {
+                    *imp.banner_mode.borrow_mut() = String::new();
+                    imp.status_banner.set_revealed(false);
+                }
                 // Если идет процедура E2E-верификации для конкретного ключа,
                 // не вмешиваемся в состояние ключей до завершения проверки
                 if imp.connecting_target_url.borrow().is_some() {
@@ -830,6 +976,8 @@ impl VrxxVpnPage {
                 }
             }
             DaemonStatus::Disconnected => {
+                *imp.banner_mode.borrow_mut() = String::new();
+                imp.status_banner.set_revealed(false);
                 // Проверяем, находимся ли мы в процессе подключения или переключения профиля
                 let is_connecting_target = imp.connecting_target_url.borrow().is_some();
                 let is_switching_loading = imp.model.borrow().as_ref().is_some_and(|model| {
@@ -872,15 +1020,51 @@ impl VrxxVpnPage {
                 }
             }
             DaemonStatus::Connecting => {
+                *imp.banner_mode.borrow_mut() = String::new();
+                imp.status_banner.set_revealed(false);
                 imp.window_title.set_subtitle(&gettext("Connecting..."));
                 if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
                     w.update_status_state("Connecting", None);
                 }
             }
             DaemonStatus::Disconnecting => {
+                *imp.banner_mode.borrow_mut() = String::new();
+                imp.status_banner.set_revealed(false);
                 imp.window_title.set_subtitle(&gettext("Disconnecting..."));
             }
+            DaemonStatus::Reconnecting {
+                attempt,
+                next_retry_in,
+            } => {
+                *imp.banner_mode.borrow_mut() = "reconnecting".to_string();
+                let banner_text = format!(
+                    "{} ({attempt}, {next_retry_in}s)",
+                    gettext("Reconnecting...")
+                );
+                imp.status_banner.set_title(&banner_text);
+                imp.status_banner.set_button_label(Some(&gettext("Cancel")));
+                imp.status_banner.set_revealed(true);
+                imp.window_title.set_subtitle(&banner_text);
+                if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
+                    w.update_status_state("Connecting", None);
+                }
+            }
+            DaemonStatus::Blocked => {
+                *imp.banner_mode.borrow_mut() = "blocked".to_string();
+                imp.status_banner
+                    .set_title(&gettext("Network blocked by Kill Switch"));
+                imp.status_banner
+                    .set_button_label(Some(&gettext("Actions…")));
+                imp.status_banner.set_revealed(true);
+                imp.connecting_target_url.replace(None);
+                imp.window_title.set_subtitle(&gettext("Network blocked"));
+                if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
+                    w.update_status_state("Error", None);
+                }
+            }
             DaemonStatus::Error => {
+                *imp.banner_mode.borrow_mut() = String::new();
+                imp.status_banner.set_revealed(false);
                 imp.connecting_target_url.replace(None);
                 imp.window_title.set_subtitle(&gettext("Connection error"));
                 if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
@@ -980,83 +1164,6 @@ impl VrxxVpnPage {
                                                 &item.ping(),
                                             );
                                         }
-
-                                        let item_clone_stats = item.clone();
-                                        let page_weak_stats = page.downgrade();
-
-                                        glib::spawn_future_local(async move {
-                                            let client = match reqwest::Client::builder()
-                                                .timeout(std::time::Duration::from_secs(2))
-                                                .build()
-                                            {
-                                                Ok(c) => c,
-                                                Err(_) => return,
-                                            };
-
-                                            let res = client
-                                                .get("http://127.0.0.1:9090/connections")
-                                                .send()
-                                                .await;
-                                            if let Ok(resp) = res {
-                                                if let Ok(json) =
-                                                    resp.json::<serde_json::Value>().await
-                                                {
-                                                    let total_down = json
-                                                        .get("downloadTotal")
-                                                        .or_else(|| json.get("download_total"))
-                                                        .and_then(|v| v.as_u64())
-                                                        .unwrap_or(0);
-                                                    let total_up = json
-                                                        .get("uploadTotal")
-                                                        .or_else(|| json.get("upload_total"))
-                                                        .and_then(|v| v.as_u64())
-                                                        .unwrap_or(0);
-
-                                                    let format_bytes = |b: u64| -> String {
-                                                        let tb = 1_099_511_627_776_f64;
-                                                        let gb = 1_073_741_824_f64;
-                                                        let mb = 1_048_576_f64;
-                                                        let kb = 1_024_f64;
-                                                        let bf = b as f64;
-
-                                                        if bf >= tb {
-                                                            format!("{:.2} TB", bf / tb)
-                                                        } else if bf >= gb {
-                                                            format!("{:.2} GB", bf / gb)
-                                                        } else if bf >= mb {
-                                                            format!("{:.1} MB", bf / mb)
-                                                        } else if bf >= kb {
-                                                            format!("{:.0} KB", bf / kb)
-                                                        } else {
-                                                            format!("{b} B")
-                                                        }
-                                                    };
-                                                    let down_str = format_bytes(total_down);
-                                                    let up_str = format_bytes(total_up);
-                                                    item_clone_stats
-                                                        .set_traffic_down(down_str.clone());
-                                                    item_clone_stats.set_traffic_up(up_str.clone());
-
-                                                    if let Some(p) = page_weak_stats.upgrade() {
-                                                        *p.imp().bytes_down.borrow_mut() =
-                                                            total_down;
-                                                        *p.imp().bytes_up.borrow_mut() = total_up;
-
-                                                        if let Some(w) = p
-                                                            .root()
-                                                            .and_downcast::<crate::window::VrxxWindow>(
-                                                        ) {
-                                                            w.update_stats(
-                                                                &item_clone_stats.time_connected(),
-                                                                &down_str,
-                                                                &up_str,
-                                                                &item_clone_stats.ping(),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        });
                                     }
                                     break;
                                 }
@@ -1402,27 +1509,164 @@ impl VrxxVpnPage {
         }
     }
 
-    /// Инициирует замер задержки (ping) для всех сохраненных профилей в списке.
+    /// Преобразует результат замера задержки в локализованную строку и логирует детали ошибки.
+    fn format_ping_result(res: crate::services::ping::PingResult, key_label: &str) -> String {
+        match res {
+            crate::services::ping::PingResult::Success(ms) => format!("{ms} ms"),
+            crate::services::ping::PingResult::Timeout => gettext("timeout"),
+            crate::services::ping::PingResult::Error(e) => {
+                tracing::debug!(
+                    target: "vrxx::ping",
+                    key = %key_label,
+                    error = %e,
+                    "Ping finished with error"
+                );
+                let e_lower = e.to_lowercase();
+                if e_lower.contains("handshake") || e_lower.contains("auth") {
+                    gettext("auth error")
+                } else {
+                    gettext("error")
+                }
+            }
+        }
+    }
+
+    /// Инициирует замер задержки (ping) для всех сохраненных профилей в списке с ограничением конкурентности.
     pub fn ping_all(&self) {
+        let mut batch: Vec<(String, bool)> = Vec::new();
         if let Some(model) = self.imp().model.borrow().as_ref() {
             let n = model.n_items();
             if n == 0 {
                 return;
             }
-            tracing::info!(target: "vrxx::ping", total_keys = n, "Initiating ping for all VPN profiles");
             for i in 0..n {
                 if let Some(item) = model
                     .item(i)
                     .and_then(|obj| obj.downcast::<VpnKeyObject>().ok())
                 {
                     if !item.is_loading() {
+                        if item.location().is_empty() || item.location() == "Unknown" {
+                            self.resolve_location_for_key(&item);
+                        }
                         item.set_ping(gettext("pinging..."));
                         item.set_is_loading(true);
-                        self.trigger_ping_key(&item);
+                        batch.push((item.url(), item.is_active()));
                     }
                 }
             }
         }
+
+        if batch.is_empty() {
+            return;
+        }
+
+        tracing::info!(
+            target: "vrxx::ping",
+            total_keys = batch.len(),
+            "Initiating batched ping for all VPN profiles"
+        );
+
+        let (sender, receiver) =
+            async_channel::unbounded::<(String, crate::services::ping::PingResult)>();
+        let is_connected = self.imp().is_connected.get();
+        let page_weak = self.downgrade();
+
+        glib::spawn_future_local(async move {
+            while let Ok((raw_url, res)) = receiver.recv().await {
+                if let Some(page) = page_weak.upgrade() {
+                    if let Some(model) = page.imp().model.borrow().as_ref() {
+                        for i in 0..model.n_items() {
+                            if let Some(item) = model
+                                .item(i)
+                                .and_then(|obj| obj.downcast::<VpnKeyObject>().ok())
+                            {
+                                if item.url() == raw_url {
+                                    item.set_is_loading(false);
+                                    let ping_val = Self::format_ping_result(res, &item.name());
+                                    item.set_ping(ping_val);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(page) = page_weak.upgrade() {
+                page.save_current_keys();
+                if let Some(w) = page.root().and_downcast::<crate::window::VrxxWindow>() {
+                    w.update_active_connection_widget();
+                }
+            }
+        });
+
+        std::thread::spawn(move || {
+            use futures_util::stream::{self, StreamExt};
+
+            let settings = crate::settings::SettingsManager::new().load();
+            let algorithm = crate::services::ping::PingAlgorithm::parse(&settings.ping_algorithm);
+            let target_url = settings.ping_target_url;
+            let socks_port = settings.socks_port;
+            let disable_ipv6 = settings.disable_ipv6;
+            let enable_fragment = settings.enable_fragment;
+
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            else {
+                for (raw_url, _) in batch {
+                    let _ =
+                        sender.send_blocking((raw_url, crate::services::ping::PingResult::Timeout));
+                }
+                return;
+            };
+
+            rt.block_on(async move {
+                stream::iter(batch)
+                    .map(|(raw_url, is_key_active)| {
+                        let sender = sender.clone();
+                        let target_url = target_url.clone();
+                        tokio::spawn(async move {
+                            let parsed = crate::domain::key_parser::parse_vpn_key(&raw_url)
+                                .unwrap_or_default();
+                            let res = if parsed.validate().is_err() {
+                                crate::services::ping::PingResult::Error(
+                                    "Невалидный ключ".to_string(),
+                                )
+                            } else {
+                                let target = crate::services::ping::PingTarget {
+                                    id: parsed.name.clone(),
+                                    host: parsed.host.clone(),
+                                    port: if parsed.port == 0 { 443 } else { parsed.port },
+                                    raw_url: raw_url.clone(),
+                                };
+                                let proxy_url = if is_connected && is_key_active {
+                                    Some(format!("socks5://127.0.0.1:{socks_port}"))
+                                } else {
+                                    None
+                                };
+                                let options = crate::services::ping::PingOptions {
+                                    algorithm,
+                                    target_url,
+                                    timeout: std::time::Duration::from_secs(8),
+                                    proxy_url,
+                                    concurrency_limit: 5,
+                                    disable_ipv6,
+                                    enable_fragment,
+                                };
+                                crate::services::ping::ping_target(&target, &options).await
+                            };
+                            let _ = sender.send((raw_url, res)).await;
+                        })
+                    })
+                    .buffer_unordered(5)
+                    .for_each(|_| async {})
+                    .await;
+            });
+        });
     }
 
     /// Инициирует замер задержки для выбранного или первого активного профиля.
@@ -1517,18 +1761,7 @@ impl VrxxVpnPage {
         glib::spawn_future_local(async move {
             if let Ok(res) = receiver.recv().await {
                 item_ui.set_is_loading(false);
-                let ping_val = match res {
-                    crate::services::ping::PingResult::Success(ms) => format!("{ms} ms"),
-                    crate::services::ping::PingResult::Timeout => gettext("timeout"),
-                    crate::services::ping::PingResult::Error(e) => {
-                        let e_lower = e.to_lowercase();
-                        if e_lower.contains("handshake") || e_lower.contains("auth") {
-                            gettext("auth error")
-                        } else {
-                            gettext("error")
-                        }
-                    }
-                };
+                let ping_val = Self::format_ping_result(res, &item_ui.name());
                 item_ui.set_ping(ping_val);
 
                 if let Some(page) = page_weak_ping.upgrade() {
@@ -1573,9 +1806,11 @@ impl VrxxVpnPage {
             let options = crate::services::ping::PingOptions {
                 algorithm,
                 target_url: settings.ping_target_url,
-                timeout: std::time::Duration::from_secs(4),
+                timeout: std::time::Duration::from_secs(8),
                 proxy_url,
                 concurrency_limit: 1,
+                disable_ipv6: settings.disable_ipv6,
+                enable_fragment: settings.enable_fragment,
             };
 
             let ping_res = if let Ok(rt) = tokio::runtime::Builder::new_current_thread()

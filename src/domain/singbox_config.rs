@@ -19,10 +19,120 @@
 //! - Генерацию изолированных микро-конфигураций (L7 Probe) для проверки работоспособности ключей
 
 use crate::domain::key_parser::ParsedKey;
-use crate::protocol::{DaemonConfigOptions, RoutingMode};
+use crate::protocol::{BlockStunMode, DaemonConfigOptions, DomainStrategy, Ipv6Mode, RoutingMode};
 use crate::settings::AppSettings;
 use serde_json::json;
 use std::str::FromStr;
+
+/// Описание SRS rule-sets для страны в режиме умной маршрутизации.
+#[derive(Debug, Clone, Copy)]
+pub struct CountrySrsSpec {
+    pub code: &'static str,
+    pub geosite_tag: &'static str,
+    pub geosite_file: &'static str,
+    pub geosite_url: &'static str,
+    pub geoip_tag: &'static str,
+    pub geoip_file: &'static str,
+    pub geoip_url: &'static str,
+}
+
+/// Поддерживаемые страны для быстрой SRS-маршрутизации.
+pub const SUPPORTED_COUNTRIES: &[CountrySrsSpec] = &[
+    CountrySrsSpec {
+        code: "ru",
+        geosite_tag: "geosite-ru",
+        geosite_file: "geosite-ru.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ru.srs",
+        geoip_tag: "geoip-ru",
+        geoip_file: "geoip-ru.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ru.srs",
+    },
+    CountrySrsSpec {
+        code: "cn",
+        geosite_tag: "geosite-cn",
+        geosite_file: "geosite-cn.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs",
+        geoip_tag: "geoip-cn",
+        geoip_file: "geoip-cn.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
+    },
+    CountrySrsSpec {
+        code: "ir",
+        geosite_tag: "geosite-ir",
+        geosite_file: "geosite-ir.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ir.srs",
+        geoip_tag: "geoip-ir",
+        geoip_file: "geoip-ir.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ir.srs",
+    },
+    CountrySrsSpec {
+        code: "by",
+        geosite_tag: "geosite-by",
+        geosite_file: "geosite-by.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-by.srs",
+        geoip_tag: "geoip-by",
+        geoip_file: "geoip-by.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/by.srs",
+    },
+    CountrySrsSpec {
+        code: "kz",
+        geosite_tag: "geosite-kz",
+        geosite_file: "geosite-kz.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-kz.srs",
+        geoip_tag: "geoip-kz",
+        geoip_file: "geoip-kz.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/kz.srs",
+    },
+    CountrySrsSpec {
+        code: "tr",
+        geosite_tag: "geosite-tr",
+        geosite_file: "geosite-tr.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-tr.srs",
+        geoip_tag: "geoip-tr",
+        geoip_file: "geoip-tr.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/tr.srs",
+    },
+    CountrySrsSpec {
+        code: "ua",
+        geosite_tag: "geosite-ua",
+        geosite_file: "geosite-ua.srs",
+        geosite_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ua.srs",
+        geoip_tag: "geoip-ua",
+        geoip_file: "geoip-ua.srs",
+        geoip_url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ua.srs",
+    },
+];
+
+/// Возвращает SRS-спецификацию для ISO-3166 кода страны (регистронезависимо).
+pub fn lookup_country_srs(code: &str) -> Option<&'static CountrySrsSpec> {
+    let norm = code.trim().to_ascii_lowercase();
+    SUPPORTED_COUNTRIES.iter().find(|c| c.code == norm)
+}
+
+/// Стандартные порты STUN/TURN, используемые браузерами для WebRTC ICE.
+pub const STUN_TURN_PORTS: &[u16] = &[
+    3478, 5349, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309,
+];
+
+/// Метка маршрутизации (`fwmark`) для исходящего трафика самого ядра sing-box.
+/// Используется таблицей `inet vrxx_killswitch` в nftables для пропуска трафика ядра к серверу.
+pub const SINGBOX_ROUTING_MARK: u32 = 0x255;
+
+/// Домены системной проверки связности ОС (NetworkManager, GNOME, KDE, Firefox, Apple, Microsoft).
+/// Исключаются из FakeIP и направляются через `local-dns` + `direct`, чтобы проверка связности
+/// через `SO_BINDTODEVICE` на физическом интерфейсе (например, `wlan0`) не упиралась в `198.18.0.0/15`.
+pub const CONNECTIVITY_CHECK_DOMAINS: &[&str] = &[
+    "ping.archlinux.org",
+    "nmcheck.gnome.org",
+    "connectivity-check.ubuntu.com",
+    "networkcheck.kde.org",
+    "fedoraproject.org",
+    "connectivitycheck.gstatic.com",
+    "detectportal.firefox.com",
+    "captive.apple.com",
+    "www.msftconnecttest.com",
+    "www.msftncsi.com",
+];
 
 /// Извлекает и формирует исходящий узел (Outbound) и endpoints (для WireGuard) для заданного ключа.
 pub fn build_proxy_outbound_and_endpoints(
@@ -287,6 +397,17 @@ pub fn build_proxy_outbound_and_endpoints(
             tls["fragment_fallback_delay"] = json!("500ms");
         }
 
+        if let Some(alpn_raw) = qp.get("alpn") {
+            let alpn_list: Vec<&str> = alpn_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !alpn_list.is_empty() {
+                tls["alpn"] = json!(alpn_list);
+            }
+        }
+
         if security == "reality" {
             let mut reality = json!({
                 "enabled": true,
@@ -328,6 +449,25 @@ pub fn build_proxy_outbound_and_endpoints(
                 hu["host"] = json!(host);
             }
             proxy_outbound["transport"] = hu;
+        }
+        "http" | "h2" => {
+            let mut http = json!({
+                "type": "http",
+            });
+            if let Some(path) = qp.get("path").filter(|p| !p.is_empty()) {
+                http["path"] = json!(path);
+            }
+            if let Some(host_raw) = qp.get("host").filter(|h| !h.is_empty()) {
+                let hosts: Vec<&str> = host_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !hosts.is_empty() {
+                    http["host"] = json!(hosts);
+                }
+            }
+            proxy_outbound["transport"] = http;
         }
         _ => {}
     }
@@ -481,6 +621,28 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }));
     }
 
+    // Ранняя блокировка IPv6 на уровне маршрутизации (до bypass_lan и geo-правил)
+    let block_ipv6 = settings.disable_ipv6 || settings.ipv6_mode == Ipv6Mode::Block;
+    if block_ipv6 {
+        rules.push(json!({
+            "ip_version": 6,
+            "action": "reject"
+        }));
+    }
+
+    // Защита от WebRTC/STUN утечек: блокируем STUN/TURN при явном On или когда outbound без UDP
+    let should_block_stun = match settings.block_stun {
+        BlockStunMode::On => true,
+        BlockStunMode::Off => false,
+        BlockStunMode::Auto => !parsed_key.supports_udp(),
+    };
+    if should_block_stun {
+        rules.push(json!({
+            "port": STUN_TURN_PORTS,
+            "action": "reject"
+        }));
+    }
+
     let geodata_dir = dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
         .join("vrxx")
@@ -553,82 +715,73 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         "outbound": "proxy"
     }));
 
-    // Региональные правила маршрутизации (RU, CN, IR, Antifilter)
-    if settings.enable_routing {
-        // Сайты РФ (category-ru)
-        if settings.route_ru_sites {
-            add_rule_set(
-                "geosite-ru",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ru.srs",
-                "geosite-ru.srs",
-            );
+    let is_full_protection = settings.routing_mode == RoutingMode::Full;
+    let mut direct_geosite_tags: Vec<String> = Vec::new();
+    let mut direct_geoip_tags: Vec<String> = Vec::new();
+
+    // Региональные правила маршрутизации (RU, CN, IR и др. выбранные страны через SRS)
+    if !is_full_protection && settings.enable_routing {
+        let mut country_specs_for_sites: Vec<&'static CountrySrsSpec> = Vec::new();
+        let mut country_specs_for_ips: Vec<&'static CountrySrsSpec> = Vec::new();
+
+        for code in &settings.direct_countries {
+            if let Some(spec) = lookup_country_srs(code) {
+                if !country_specs_for_sites.iter().any(|s| s.code == spec.code) {
+                    country_specs_for_sites.push(spec);
+                }
+                if !country_specs_for_ips.iter().any(|s| s.code == spec.code) {
+                    country_specs_for_ips.push(spec);
+                }
+            }
+        }
+
+        let mut add_legacy_site = |flag: bool, code: &str| {
+            if flag {
+                if let Some(spec) = lookup_country_srs(code) {
+                    if !country_specs_for_sites.iter().any(|s| s.code == spec.code) {
+                        country_specs_for_sites.push(spec);
+                    }
+                }
+            }
+        };
+        add_legacy_site(settings.route_ru_sites, "ru");
+        add_legacy_site(settings.route_cn_sites, "cn");
+        add_legacy_site(settings.route_ir_sites, "ir");
+
+        let mut add_legacy_ip = |flag: bool, code: &str| {
+            if flag {
+                if let Some(spec) = lookup_country_srs(code) {
+                    if !country_specs_for_ips.iter().any(|s| s.code == spec.code) {
+                        country_specs_for_ips.push(spec);
+                    }
+                }
+            }
+        };
+        add_legacy_ip(settings.route_ru_ips, "ru");
+        add_legacy_ip(settings.route_cn_ips, "cn");
+        add_legacy_ip(settings.route_ir_ips, "ir");
+
+        for spec in country_specs_for_sites {
+            add_rule_set(spec.geosite_tag, spec.geosite_url, spec.geosite_file);
+            direct_geosite_tags.push(spec.geosite_tag.to_string());
+        }
+        for spec in country_specs_for_ips {
+            add_rule_set(spec.geoip_tag, spec.geoip_url, spec.geoip_file);
+            direct_geoip_tags.push(spec.geoip_tag.to_string());
+        }
+
+        // Один батч-правило для всех доменных SRS прямых стран
+        if !direct_geosite_tags.is_empty() {
             rules.push(json!({
-                "rule_set": ["geosite-ru"],
+                "rule_set": direct_geosite_tags,
                 "outbound": "direct"
             }));
         }
 
-        // IP РФ (ru)
-        if settings.route_ru_ips {
-            add_rule_set(
-                "geoip-ru",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ru.srs",
-                "geoip-ru.srs",
-            );
+        // Один батч-правило для всех IP SRS прямых стран
+        if !direct_geoip_tags.is_empty() {
             rules.push(json!({
-                "rule_set": ["geoip-ru"],
-                "outbound": "direct"
-            }));
-        }
-
-        // Сайты Китая (cn)
-        if settings.route_cn_sites {
-            add_rule_set(
-                "geosite-cn",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs",
-                "geosite-cn.srs",
-            );
-            rules.push(json!({
-                "rule_set": ["geosite-cn"],
-                "outbound": "direct"
-            }));
-        }
-
-        // IP Китая (cn)
-        if settings.route_cn_ips {
-            add_rule_set(
-                "geoip-cn",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
-                "geoip-cn.srs",
-            );
-            rules.push(json!({
-                "rule_set": ["geoip-cn"],
-                "outbound": "direct"
-            }));
-        }
-
-        // Сайты Ирана (category-ir)
-        if settings.route_ir_sites {
-            add_rule_set(
-                "geosite-ir",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ir.srs",
-                "geosite-ir.srs",
-            );
-            rules.push(json!({
-                "rule_set": ["geosite-ir"],
-                "outbound": "direct"
-            }));
-        }
-
-        // IP Ирана (ir)
-        if settings.route_ir_ips {
-            add_rule_set(
-                "geoip-ir",
-                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ir.srs",
-                "geoip-ir.srs",
-            );
-            rules.push(json!({
-                "rule_set": ["geoip-ir"],
+                "rule_set": direct_geoip_tags,
                 "outbound": "direct"
             }));
         }
@@ -708,8 +861,8 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }
     }
 
-    // Локальная сеть
-    if settings.bypass_lan {
+    // Локальная сеть (в режиме Full отключаем bypass_lan для исключения утечек в публичных сетях)
+    if !is_full_protection && settings.bypass_lan {
         add_rule_set(
             "geoip-private",
             "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs",
@@ -721,13 +874,12 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }));
     }
 
-    // Блокировка IPv6 на уровне маршрутизации
-    if settings.disable_ipv6 {
-        rules.push(json!({
-            "ip_version": 6,
-            "action": "reject"
-        }));
-    }
+    // Исключение доменов системной проверки связности ОС (NetworkManager и др.) из проксирования,
+    // чтобы сокеты с SO_BINDTODEVICE (например, на wlan0) корректно проверяли доступ в сеть.
+    rules.push(json!({
+        "domain": CONNECTIVITY_CHECK_DOMAINS,
+        "outbound": "direct"
+    }));
 
     // Обход самого адреса прокси-сервера (direct)
     if !parsed_key.host.is_empty() {
@@ -744,24 +896,34 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }
     }
 
-    let default_outbound = if settings.routing_mode == RoutingMode::Bypass {
-        "proxy"
-    } else {
+    let default_outbound = if settings.routing_mode == RoutingMode::Proxy {
         "direct"
+    } else {
+        "proxy"
     };
 
-    let route_obj = json!({
+    let mut route_obj = json!({
         "rules": rules,
         "rule_set": rule_sets,
         "default_domain_resolver": "local-dns",
         "final": default_outbound,
         "auto_detect_interface": true
     });
+    if settings.tun_mode && settings.kill_switch {
+        route_obj["default_mark"] = json!(SINGBOX_ROUTING_MARK);
+    }
 
     // =========================================================================
     // 4. КОНФИГУРАЦИЯ DNS (DNS SUB-CONFIG)
     // =========================================================================
     let mut dns_rules = vec![];
+
+    if block_ipv6 {
+        dns_rules.push(json!({
+            "query_type": ["AAAA"],
+            "action": "reject"
+        }));
+    }
 
     // Прямой резолвинг хоста прокси через local-dns
     if !parsed_key.host.is_empty() && std::net::IpAddr::from_str(&parsed_key.host).is_err() {
@@ -771,12 +933,11 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         }));
     }
 
-    if settings.disable_ipv6 {
-        dns_rules.push(json!({
-            "query_type": ["AAAA"],
-            "action": "reject"
-        }));
-    }
+    // Домены проверки связности ОС всегда резолвятся реальным IP через local-dns до правил FakeIP
+    dns_rules.push(json!({
+        "domain": CONNECTIVITY_CHECK_DOMAINS,
+        "server": "local-dns"
+    }));
 
     // Принудительный резолвинг Google через remote-dns (или fake-dns)
     dns_rules.push(json!({
@@ -796,14 +957,6 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
         "server": if settings.enable_fake_dns { "fake-dns" } else { "remote-dns" }
     }));
 
-    // Сайты РФ резолвим через local-dns
-    if settings.route_ru_sites {
-        dns_rules.push(json!({
-            "rule_set": ["geosite-ru"],
-            "server": "local-dns"
-        }));
-    }
-
     let mut dns_servers = vec![
         json!({
             "tag": "remote-dns",
@@ -816,6 +969,36 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
             "type": "local"
         }),
     ];
+
+    let direct_doh_ip = if is_full_protection
+        || direct_geosite_tags.is_empty()
+        || settings.routing_mode == RoutingMode::Compat
+    {
+        None
+    } else {
+        settings.direct_dns.doh_server_ip()
+    };
+
+    let direct_dns_tag = if let Some(ip) = direct_doh_ip {
+        // В sing-box 1.13+ для прямого DoH поле detour не указывается (иначе ошибка "detour to an empty direct outbound makes no sense")
+        dns_servers.push(json!({
+            "tag": "direct-dns",
+            "type": "https",
+            "server": ip
+        }));
+        "direct-dns"
+    } else {
+        "local-dns"
+    };
+
+    // Прямые домены выбранных стран резолвим через шифрованный DoH (direct-dns) в Smart/Bypass,
+    // или через local-dns в Compat; в режиме Full — всё через remote-dns/fake-dns.
+    if !is_full_protection && !direct_geosite_tags.is_empty() {
+        dns_rules.push(json!({
+            "rule_set": direct_geosite_tags,
+            "server": direct_dns_tag
+        }));
+    }
 
     if settings.enable_fake_dns {
         dns_servers.push(json!({
@@ -869,11 +1052,38 @@ pub fn build_singbox_config<'a, O: IntoConfigOptions<'a>>(
     serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Параметры генерации конфигурации для изолированной L7-проверки (Sandbox Probe).
+#[derive(Debug, Clone)]
+pub struct ProbeConfigOptions {
+    pub disable_ipv6: bool,
+    pub enable_fragment: bool,
+    pub domain_strategy: DomainStrategy,
+}
+
+impl Default for ProbeConfigOptions {
+    fn default() -> Self {
+        Self {
+            disable_ipv6: true,
+            enable_fragment: false,
+            domain_strategy: DomainStrategy::AsIs,
+        }
+    }
+}
+
 /// Генерирует ультра-легковесный JSON-конфиг для изолированной L7 проверки (Sandbox Probe) отдельного ключа.
 pub fn build_singbox_probe_config(parsed_key: &ParsedKey, probe_port: u16) -> String {
+    build_singbox_probe_config_with_options(parsed_key, probe_port, &ProbeConfigOptions::default())
+}
+
+/// Генерирует JSON-конфиг для изолированной L7 проверки с учётом пользовательских сетевых опций.
+pub fn build_singbox_probe_config_with_options(
+    parsed_key: &ParsedKey,
+    probe_port: u16,
+    opts: &ProbeConfigOptions,
+) -> String {
     let proto_lower = parsed_key.protocol.to_lowercase();
     let (proxy_outbound, endpoints) =
-        build_proxy_outbound_and_endpoints(parsed_key, false, 8, false);
+        build_proxy_outbound_and_endpoints(parsed_key, false, 8, opts.enable_fragment);
 
     let mut outbounds = vec![
         proxy_outbound,
@@ -892,11 +1102,24 @@ pub fn build_singbox_probe_config(parsed_key: &ParsedKey, probe_port: u16) -> St
             "server": "local-dns"
         }));
     }
+    if opts.disable_ipv6 {
+        dns_rules.push(json!({
+            "query_type": ["AAAA"],
+            "action": "reject"
+        }));
+    }
 
     let mut route_rules = vec![json!({
         "action": "hijack-dns",
         "port": [53]
     })];
+
+    if opts.disable_ipv6 {
+        route_rules.push(json!({
+            "ip_version": 6,
+            "action": "reject"
+        }));
+    }
 
     if !parsed_key.host.is_empty() {
         if std::net::IpAddr::from_str(&parsed_key.host).is_ok() {
@@ -910,6 +1133,27 @@ pub fn build_singbox_probe_config(parsed_key: &ParsedKey, probe_port: u16) -> St
                 "outbound": "direct"
             }));
         }
+    }
+
+    let mut dns_obj = json!({
+        "servers": [
+            {
+                "tag": "remote-dns",
+                "type": "https",
+                "server": "1.1.1.1",
+                "detour": "proxy"
+            },
+            {
+                "tag": "local-dns",
+                "type": "local"
+            }
+        ],
+        "rules": dns_rules,
+        "final": "remote-dns"
+    });
+    let strategy_lower = opts.domain_strategy.singbox_strategy();
+    if !strategy_lower.is_empty() {
+        dns_obj["strategy"] = json!(strategy_lower);
     }
 
     let mut root = json!({
@@ -932,22 +1176,7 @@ pub fn build_singbox_probe_config(parsed_key: &ParsedKey, probe_port: u16) -> St
             "final": "proxy",
             "auto_detect_interface": true
         },
-        "dns": {
-            "servers": [
-                {
-                    "tag": "remote-dns",
-                    "type": "https",
-                    "server": "1.1.1.1",
-                    "detour": "proxy"
-                },
-                {
-                    "tag": "local-dns",
-                    "type": "local"
-                }
-            ],
-            "rules": dns_rules,
-            "final": "remote-dns"
-        }
+        "dns": dns_obj
     });
 
     if !endpoints.is_empty() {
@@ -1319,5 +1548,329 @@ mod tests {
             .unwrap()
             .iter()
             .any(|i| i["type"] == "tun"));
+    }
+
+    #[test]
+    fn test_connectivity_check_domains_bypass_fakeip() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::DaemonConfigOptions;
+
+        let key = parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&sni=gateway.example.com#TestKey").unwrap();
+        let options = DaemonConfigOptions {
+            tun_mode: true,
+            enable_fake_dns: true,
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &options)).unwrap();
+
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        let connectivity_dns_idx = dns_rules
+            .iter()
+            .position(|r| {
+                r["server"] == "local-dns"
+                    && r["domain"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|x| x == "ping.archlinux.org"))
+            })
+            .expect("Должно быть DNS-правило local-dns для доменов проверки связности");
+        let fake_dns_idx = dns_rules
+            .iter()
+            .position(|r| r["server"] == "fake-dns" && r.get("inbound").is_some())
+            .expect("Должно быть catch-all правило fake-dns");
+        assert!(
+            connectivity_dns_idx < fake_dns_idx,
+            "Правило local-dns для connectivity-check должно стоять раньше fake-dns"
+        );
+
+        let route_rules = val["route"]["rules"].as_array().unwrap();
+        assert!(
+            route_rules.iter().any(|r| {
+                r["outbound"] == "direct"
+                    && r["domain"].as_array().is_some_and(|d| {
+                        d.iter().any(|x| x == "ping.archlinux.org")
+                            && d.iter().any(|x| x == "nmcheck.gnome.org")
+                    })
+            }),
+            "Домены проверки связности должны иметь direct-правило в route.rules"
+        );
+    }
+
+    #[test]
+    fn test_alpn_and_http_transport_parsing() {
+        use crate::domain::key_parser::parse_vpn_key;
+
+        let key = parse_vpn_key(
+            "vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@example.com:443?security=tls&sni=example.com&alpn=h2,http/1.1&type=http&host=cdn.example.com,edge.example.com&path=/api#AlpnHttp",
+        )
+        .unwrap();
+
+        let (outbound, _) = build_proxy_outbound_and_endpoints(&key, false, 8, false);
+        assert_eq!(outbound["tls"]["alpn"], json!(["h2", "http/1.1"]));
+        assert_eq!(outbound["transport"]["type"], "http");
+        assert_eq!(outbound["transport"]["path"], "/api");
+        assert_eq!(
+            outbound["transport"]["host"],
+            json!(["cdn.example.com", "edge.example.com"])
+        );
+    }
+
+    #[test]
+    fn test_probe_config_disables_ipv6_by_default() {
+        use crate::domain::key_parser::parse_vpn_key;
+
+        let key = parse_vpn_key(
+            "vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443?security=tls&sni=example.com#ProbeTest",
+        )
+        .unwrap();
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_probe_config(&key, 12345)).unwrap();
+
+        assert!(val["dns"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["query_type"] == json!(["AAAA"])));
+        assert!(val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["ip_version"] == 6));
+    }
+
+    #[test]
+    fn test_kill_switch_sets_default_mark_in_tun_mode() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::DaemonConfigOptions;
+
+        let key = parse_vpn_key(
+            "vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&sni=gateway.example.com#MarkTest",
+        )
+        .unwrap();
+
+        let opts_ks = DaemonConfigOptions {
+            tun_mode: true,
+            kill_switch: true,
+            ..Default::default()
+        };
+        let val_ks: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts_ks)).unwrap();
+        assert_eq!(val_ks["route"]["default_mark"], SINGBOX_ROUTING_MARK);
+
+        let opts_no_ks = DaemonConfigOptions {
+            tun_mode: true,
+            kill_switch: false,
+            ..Default::default()
+        };
+        let val_no_ks: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts_no_ks)).unwrap();
+        assert!(val_no_ks["route"].get("default_mark").is_none());
+    }
+
+    #[test]
+    fn test_ipv6_reject_rule_precedes_bypass_lan_and_geo_rules() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{DaemonConfigOptions, Ipv6Mode};
+
+        let key = parse_vpn_key(
+            "vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@example.com:443?security=tls&sni=example.com#IPv6Order",
+        )
+        .unwrap();
+        let options = DaemonConfigOptions {
+            disable_ipv6: false,
+            ipv6_mode: Ipv6Mode::Block,
+            bypass_lan: true,
+            route_ru_sites: true,
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &options)).unwrap();
+        let route_rules = val["route"]["rules"].as_array().unwrap();
+        let ipv6_idx = route_rules
+            .iter()
+            .position(|r| r["ip_version"] == 6 && r["action"] == "reject")
+            .unwrap();
+        let lan_idx = route_rules
+            .iter()
+            .position(|r| r["rule_set"] == json!(["geoip-private"]))
+            .unwrap();
+        assert!(
+            ipv6_idx < lan_idx,
+            "Правило блокировки IPv6 должно стоять раньше bypass_lan"
+        );
+
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        assert_eq!(dns_rules[0]["query_type"], json!(["AAAA"]));
+        assert_eq!(dns_rules[0]["action"], "reject");
+    }
+
+    #[test]
+    fn test_stun_blocking_auto_blocks_http_allows_vless() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{BlockStunMode, DaemonConfigOptions};
+
+        let http_key = parse_vpn_key("http://user:pass@1.2.3.4:8080#HTTP").unwrap();
+        let vless_key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#VLESS")
+                .unwrap();
+
+        let opts = DaemonConfigOptions {
+            block_stun: BlockStunMode::Auto,
+            ..Default::default()
+        };
+
+        let http_val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&http_key, &opts)).unwrap();
+        assert!(http_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["port"] == json!(STUN_TURN_PORTS)));
+
+        let vless_val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&vless_key, &opts)).unwrap();
+        assert!(!vless_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["port"] == json!(STUN_TURN_PORTS)));
+    }
+
+    #[test]
+    fn test_stun_blocking_explicit_on_and_off() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{BlockStunMode, DaemonConfigOptions};
+
+        let vless_key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#VLESS")
+                .unwrap();
+        let http_key = parse_vpn_key("http://user:pass@1.2.3.4:8080#HTTP").unwrap();
+
+        let opts_on = DaemonConfigOptions {
+            block_stun: BlockStunMode::On,
+            ..Default::default()
+        };
+        let vless_val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&vless_key, &opts_on)).unwrap();
+        assert!(vless_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["port"] == json!(STUN_TURN_PORTS)));
+
+        let opts_off = DaemonConfigOptions {
+            block_stun: BlockStunMode::Off,
+            ..Default::default()
+        };
+        let http_val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&http_key, &opts_off)).unwrap();
+        assert!(!http_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "reject" && r["port"] == json!(STUN_TURN_PORTS)));
+    }
+
+    #[test]
+    fn test_full_protection_mode_has_no_country_split_or_lan_bypass() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{DaemonConfigOptions, RoutingMode};
+
+        let key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#FullTest")
+                .unwrap();
+        let opts = DaemonConfigOptions {
+            routing_mode: RoutingMode::Full,
+            bypass_lan: true,
+            route_ru_sites: true,
+            direct_countries: vec!["ru".to_string(), "cn".to_string()],
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts)).unwrap();
+        assert_eq!(val["route"]["final"], "proxy");
+
+        let route_rules = val["route"]["rules"].as_array().unwrap();
+        assert!(!route_rules
+            .iter()
+            .any(|r| r.get("rule_set").is_some_and(|rs| {
+                let s = rs.to_string();
+                s.contains("geosite-ru") || s.contains("geoip-private")
+            })));
+
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        assert!(!dns_rules.iter().any(|r| r
+            .get("rule_set")
+            .is_some_and(|rs| rs.to_string().contains("geosite-ru"))));
+    }
+
+    #[test]
+    fn test_smart_mode_batches_multi_country_srs_and_uses_encrypted_direct_dns() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{DaemonConfigOptions, DirectDnsPreset, RoutingMode};
+
+        let key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#SmartTest")
+                .unwrap();
+        let opts = DaemonConfigOptions {
+            routing_mode: RoutingMode::Smart,
+            direct_countries: vec!["ru".to_string(), "cn".to_string(), "ir".to_string()],
+            direct_dns: DirectDnsPreset::Quad9,
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts)).unwrap();
+        assert_eq!(val["route"]["final"], "proxy");
+
+        let route_rules = val["route"]["rules"].as_array().unwrap();
+        let batch_sites = route_rules.iter().find(|r| {
+            r["outbound"] == "direct"
+                && r["rule_set"] == json!(["geosite-ru", "geosite-cn", "geosite-ir"])
+        });
+        assert!(
+            batch_sites.is_some(),
+            "Ожидалось объединённое правило geosite для стран"
+        );
+
+        let dns_servers = val["dns"]["servers"].as_array().unwrap();
+        assert!(dns_servers.iter().any(|s| {
+            s["tag"] == "direct-dns"
+                && s["type"] == "https"
+                && s["server"] == "9.9.9.9"
+                && s.get("detour").is_none()
+        }));
+
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules.iter().any(|r| {
+            r["server"] == "direct-dns"
+                && r["rule_set"] == json!(["geosite-ru", "geosite-cn", "geosite-ir"])
+        }));
+    }
+
+    #[test]
+    fn test_compat_mode_uses_local_dns_for_direct_countries() {
+        use crate::domain::key_parser::parse_vpn_key;
+        use crate::protocol::{DaemonConfigOptions, DirectDnsPreset, RoutingMode};
+
+        let key =
+            parse_vpn_key("vless://a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0@1.1.1.1:443#CompatTest")
+                .unwrap();
+        let opts = DaemonConfigOptions {
+            routing_mode: RoutingMode::Compat,
+            direct_countries: vec!["ru".to_string()],
+            direct_dns: DirectDnsPreset::Cloudflare,
+            ..Default::default()
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&build_singbox_config(&key, &opts)).unwrap();
+        let dns_rules = val["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules
+            .iter()
+            .any(|r| r["server"] == "local-dns" && r["rule_set"] == json!(["geosite-ru"])));
     }
 }

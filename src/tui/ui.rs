@@ -80,6 +80,10 @@ pub fn draw_ui(f: &mut Frame, app: &mut App) {
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let (status_color, status_text) = if app.status == "Connecting" {
         (Color::Yellow, gettext("Connecting..."))
+    } else if app.status == "Reconnecting" {
+        (Color::Yellow, gettext("Reconnecting..."))
+    } else if app.status == "Blocked" {
+        (Color::Red, gettext("Network blocked"))
     } else if app.status == "Disconnecting" {
         (Color::Yellow, gettext("Disconnecting..."))
     } else if app.status == "Error (Daemon Offline)" {

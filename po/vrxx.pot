@@ -2175,3 +2175,105 @@ msgstr ""
 
 msgid "Server Name"
 msgstr ""
+
+msgid "Reconnecting..."
+msgstr ""
+
+msgid "Network blocked"
+msgstr ""
+
+msgid "Network blocked by Kill Switch"
+msgstr ""
+
+msgid "All traffic outside the VPN tunnel is blocked to prevent IP leaks. You can retry the connection or release the firewall block."
+msgstr ""
+
+msgid "Release Block"
+msgstr ""
+
+msgid "Retry Connection"
+msgstr ""
+
+msgid "Kill Switch block released"
+msgstr ""
+
+msgid "Proxy mode: limited protection against WebRTC/UDP leaks"
+msgstr ""
+
+msgid "Details"
+msgstr ""
+
+msgid "Enable TUN mode in Settings for full WebRTC/UDP leak protection"
+msgstr ""
+
+msgid "Actions…"
+msgstr ""
+
+msgid "Leak Protection & Resilience"
+msgstr ""
+
+msgid "Prevent IP, DNS, IPv6, and WebRTC leaks and recover automatically after drops"
+msgstr ""
+
+msgid "Kill Switch (nftables)"
+msgstr ""
+
+msgid "Block traffic outside the VPN tunnel on disconnect or crash"
+msgstr ""
+
+msgid "Auto-reconnect"
+msgstr ""
+
+msgid "Restore VPN automatically after drops or system sleep"
+msgstr ""
+
+msgid "IPv6 Handling"
+msgstr ""
+
+msgid "Block IPv6 or route it inside the VPN tunnel"
+msgstr ""
+
+msgid "Block all IPv6"
+msgstr ""
+
+msgid "Route via VPN tunnel"
+msgstr ""
+
+msgid "WebRTC / STUN Protection"
+msgstr ""
+
+msgid "Block STUN/TURN ports when outbound lacks UDP support"
+msgstr ""
+
+msgid "Automatic"
+msgstr ""
+
+msgid "Always block"
+msgstr ""
+
+msgid "Off"
+msgstr ""
+
+msgid "Direct DNS Resolver"
+msgstr ""
+
+msgid "Encrypted DoH resolver for direct country domains"
+msgstr ""
+
+msgid "Cloudflare (DoH)"
+msgstr ""
+
+msgid "Google (DoH)"
+msgstr ""
+
+msgid "Quad9 (DoH)"
+msgstr ""
+
+msgid "AdGuard (DoH)"
+msgstr ""
+
+msgid "Yandex (DoH)"
+msgstr ""
+
+msgid "System DNS"
+msgstr ""

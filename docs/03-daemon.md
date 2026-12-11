@@ -85,15 +85,26 @@ WantedBy=multi-user.target
    - Если процесс завис — отправка `SIGKILL`.
    - Очистка сетевых интерфейсов и DNS-правил.
 
-## 4. Сетевые компоненты (TunManager & DnsManager)
+## 4. Сетевые компоненты и самовосстановление (`network.rs`)
 
 ### TUN-режим (`src/daemon/network.rs` & `sing-box`):
-- Для основного ядра `sing-box` управление интерфейсом `vrxx-tun`, назначение IP-адресов (`172.19.0.1/30` IPv4, `fdfe:dcba:9876::1/126` IPv6) и маршрутизация выполняются нативно ядром `sing-box` (`auto_route: true, strict_route: true`). Демон очищает возможные сиротские интерфейсы перед запуском и после остановки.
-- `TunManager` используется как fallback-драйвер для ручного режима и сторонних ядер: создание интерфейса через `tun-rs`, перевод в `UP` через `rtnetlink` и добавление маршрутов в таблицу 100.
+- Управление интерфейсом `vrxx-tun`, назначение IP-адресов (`172.19.0.1/30` IPv4, `fdfe:dcba:9876::1/126` IPv6), маршрутизация (`auto_route: true, strict_route: true`) и перехват DNS (`hijack-dns`) выполняются нативно ядром `sing-box`.
+- **Демон (`network::self_heal` и `ProxyManager::stop_proxy`)** очищает возможные сиротские интерфейсы `vrxx-tun`, устаревшие правила `ip rule table 100` и `table 2022` (sing-box 1.13+) и сбрасывает `org.gnome.system.proxy` при старте и после остановки ядра.
 
-### Менеджер DNS (`src/daemon/dns.rs`):
-- Перенаправление DNS через `systemd-resolved` (`org.freedesktop.resolve1.Manager` по D-Bus с помощью крейта `zbus`).
-- Методы: `set_link_dns` (привязка виртуальных DNS), `set_link_domains` (маршрутный домен `~.`), `reset_dns` (восстановление исходного DNS при остановке).
+### Kill Switch (`src/daemon/killswitch.rs`):
+- Использует отдельную таблицу `inet vrxx_killswitch` с приоритетом `-100` (`policy drop`), пропуская только `lo`, `vrxx-tun`, трафик ядра с `fwmark 0x255` (`route.default_mark`), IP сервера и (опционально) DHCP/LAN.
+- При неожиданном падении ядра блокировка **не снимается**. При штатном `stop_proxy` или `systemctl stop vrxx-daemon` блокировка снимается.
+- Эндпоинты: `GET /api/killswitch` (состояние и счётчик дропнутых пакетов), `POST /api/killswitch/release`, `GET /api/protection` (самопроверка egress-локации через туннель без сохранения реального IP на диск).
+
+### Supervisor и автопереподключение (`src/daemon/supervisor.rs`):
+- При неожиданном завершении ядра или 2 подряд неудачных сквозных health-check (`check_tunnel_health` через `socks5h://127.0.0.1:<port>`) демон переходит в `DaemonStatus::Reconnecting` с экспоненциальным backoff (`1 → 2 → 4 → 8 → 16 → 30 с`, ±20% jitter), сохраняя Kill Switch активным на время переподключения.
+- После исчерпания попыток при активном Kill Switch демон переходит в `DaemonStatus::Blocked` (ручной повтор — `POST /api/proxy/retry`, снятие блокировки — `POST /api/killswitch/release`).
+- Демон отслеживает пробуждение системы по D-Bus (`org.freedesktop.login1.Manager.PrepareForSleep`) и запускает немедленную проверку туннеля.
+
+### Что делать, если пропала сеть (аварийное снятие блокировки):
+1. Выполнить в терминале: `sudo vrxx --release-killswitch` (работает даже при остановленном демоне).
+2. Либо остановить службу: `sudo systemctl stop vrxx-daemon` (при штатной остановке демон сам удаляет таблицу `inet vrxx_killswitch`).
+3. Для постоянной блокировки включения Kill Switch при старте системы создайте файл `/etc/vrxx/no-killswitch`.
 
 ## 5. Стандарты реализации и CONTRIBUTING
 

@@ -68,9 +68,10 @@ flowchart TD
 - **Системный сервис:** Устанавливается в `/usr/lib/systemd/system/vrxx-daemon.service` и запускается от пользователя `root`.
 - **Unix Domain Socket:** Демон слушает сокет `/run/vrxx/daemon.sock` (права `0666` или группа `wheel`/`vrxx`) через `Tokio Async Unix Listener`.
 - **Компоненты демона:**
-  - **ProxyManager**: управляет жизненным циклом процесса Sing-box (запуск `sing-box run -c stdin`, остановка, мониторинг падений).
-  - **TunManager**: создает интерфейс `vrxx-tun` через `tun-rs` и настраивает маршруты ядра через `rtnetlink`.
-  - **DnsManager**: взаимодействует с `systemd-resolved` по D-Bus (крейт `zbus`) для перенаправления DNS-запросов в туннель.
+  - **ProxyManager**: управляет жизненным циклом процесса Sing-box (запуск `sing-box run -c stdin`, остановка, мониторинг падений) и интеграцией с Kill Switch.
+  - **KillSwitch (`killswitch.rs`)**: системный Kill Switch на `nftables` (таблица `inet vrxx_killswitch`), блокирующий трафик вне `vrxx-tun` и поддерживающий персистентный флаг `/var/lib/vrxx/killswitch.armed`.
+  - **Supervisor (`supervisor.rs`)**: экспоненциальный backoff с jitter для автопереподключения, сквозной health-check через туннель и мониторинг `PrepareForSleep` в демоне.
+  - **Network (`network.rs`)**: процедуры самовосстановления (`self_heal` — очистка сиротских интерфейсов `vrxx-tun`, старых правил маршрутизации `table 100` и `table 2022` и сброс системного прокси GNOME при отключении).
   - **EventManager**: кольцевой буфер и широковещательный канал для трансляции логов и событий в реальном времени.
 
 ## Слой Domain (Данные и конфигурация)
@@ -112,13 +113,8 @@ sequenceDiagram
     UI->>Socket: POST /api/proxy/start (config)
     Socket->>API: Forward Command
     
-    alt Если TUN включен
-        API->>API: TunManager: Создание vrxx-tun
-        API->>API: DnsManager: Настройка systemd-resolved
-    end
-    
     API->>Core: spawn(sing-box run -c stdin)
-    API-->>Core: Запись JSON конфига в stdin
+    API-->>Core: Запись JSON конфига в stdin (при TUN ядро само поднимает vrxx-tun)
     
     par Мониторинг & Event Stream
         Core-->>API: stdout/stderr (Core Logs)
