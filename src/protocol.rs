@@ -69,6 +69,11 @@ pub enum DaemonStatus {
     Connecting,
     Connected,
     Disconnecting,
+    Reconnecting {
+        attempt: u32,
+        next_retry_in: u64,
+    },
+    Blocked,
     Error,
 }
 
@@ -104,6 +109,8 @@ impl DaemonStatus {
             Self::Connecting => "connecting",
             Self::Connected => "connected",
             Self::Disconnecting => "disconnecting",
+            Self::Reconnecting { .. } => "reconnecting",
+            Self::Blocked => "blocked",
             Self::Error => "error",
         }
     }
@@ -116,6 +123,14 @@ impl std::fmt::Display for DaemonStatus {
             Self::Connecting => write!(f, "Connecting"),
             Self::Connected => write!(f, "Connected"),
             Self::Disconnecting => write!(f, "Disconnecting"),
+            Self::Reconnecting {
+                attempt,
+                next_retry_in,
+            } => write!(
+                f,
+                "Reconnecting (attempt {attempt}, retry in {next_retry_in}s)"
+            ),
+            Self::Blocked => write!(f, "Blocked"),
             Self::Error => write!(f, "Error"),
         }
     }
@@ -129,6 +144,11 @@ impl std::str::FromStr for DaemonStatus {
             "connecting" => Ok(Self::Connecting),
             "connected" => Ok(Self::Connected),
             "disconnecting" => Ok(Self::Disconnecting),
+            "reconnecting" => Ok(Self::Reconnecting {
+                attempt: 1,
+                next_retry_in: 1,
+            }),
+            "blocked" => Ok(Self::Blocked),
             "error" => Ok(Self::Error),
             other => Err(format!("Unknown daemon status: '{other}'")),
         }
@@ -281,6 +301,18 @@ fn default_mux_concurrency() -> i32 {
 fn default_true() -> bool {
     true
 }
+fn default_max_reconnect_attempts() -> u32 {
+    10
+}
+fn default_health_check_interval_secs() -> u32 {
+    15
+}
+fn default_health_check_urls() -> Vec<String> {
+    vec![
+        "https://www.gstatic.com/generate_204".to_string(),
+        "https://cp.cloudflare.com/".to_string(),
+    ]
+}
 
 /// Строго типизированные параметры конфигурации, передаваемые клиентом в демон.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -291,6 +323,14 @@ pub struct DaemonConfigOptions {
     pub kill_switch: bool,
     #[serde(default)]
     pub kill_switch_persistent: bool,
+    #[serde(default)]
+    pub auto_reconnect: bool,
+    #[serde(default = "default_max_reconnect_attempts")]
+    pub max_reconnect_attempts: u32,
+    #[serde(default = "default_health_check_interval_secs")]
+    pub health_check_interval_secs: u32,
+    #[serde(default = "default_health_check_urls")]
+    pub health_check_urls: Vec<String>,
     #[serde(default = "default_socks_port")]
     pub socks_port: u16,
     #[serde(default = "default_http_port")]
@@ -347,6 +387,10 @@ impl Default for DaemonConfigOptions {
             tun_mode: false,
             kill_switch: false,
             kill_switch_persistent: false,
+            auto_reconnect: false,
+            max_reconnect_attempts: default_max_reconnect_attempts(),
+            health_check_interval_secs: default_health_check_interval_secs(),
+            health_check_urls: default_health_check_urls(),
             socks_port: default_socks_port(),
             http_port: default_http_port(),
             allow_lan: false,
@@ -433,6 +477,10 @@ impl From<&AppSettings> for DaemonConfigOptions {
             tun_mode: s.tun_mode,
             kill_switch: false,
             kill_switch_persistent: false,
+            auto_reconnect: false,
+            max_reconnect_attempts: default_max_reconnect_attempts(),
+            health_check_interval_secs: default_health_check_interval_secs(),
+            health_check_urls: default_health_check_urls(),
             socks_port: s.socks_port,
             http_port: s.http_port,
             allow_lan: s.allow_lan,
@@ -595,5 +643,28 @@ impl ProtocolSettings {
             Self::Socks(_) => "SOCKS",
             Self::Http(_) => "HTTP",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_daemon_status_reconnecting_and_blocked_serde() {
+        let reconnecting = DaemonStatus::Reconnecting {
+            attempt: 3,
+            next_retry_in: 8,
+        };
+        let json = serde_json::to_string(&reconnecting).unwrap();
+        let parsed: DaemonStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, reconnecting);
+        assert_eq!(parsed.as_str(), "reconnecting");
+
+        let blocked = DaemonStatus::Blocked;
+        let json_blocked = serde_json::to_string(&blocked).unwrap();
+        assert_eq!(json_blocked, "\"blocked\"");
+        let parsed_blocked: DaemonStatus = serde_json::from_str(&json_blocked).unwrap();
+        assert_eq!(parsed_blocked, DaemonStatus::Blocked);
     }
 }

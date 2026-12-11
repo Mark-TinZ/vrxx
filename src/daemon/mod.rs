@@ -17,6 +17,7 @@
 //! - [`core`]: Менеджер процесса ядра `sing-box` ([`core::ProxyManager`]), парсинг логов и мониторинг
 //! - [`killswitch`]: Системный Kill Switch на базе `nftables` (`inet vrxx_killswitch`)
 //! - [`network`]: Процедуры самовосстановления сети (`self_heal`) и сброс системного прокси GNOME
+//! - [`supervisor`]: Автопереподключение с backoff, health-check и мониторинг сна (`PrepareForSleep`)
 //! - [`events`]: Шина широковещательных событий [`events::EventManager`] и кольцевой буфер логов
 //! - [`updater`]: Обнаружение исполняемых файлов сетевого ядра в системе
 
@@ -26,6 +27,7 @@ pub mod core;
 pub mod events;
 pub mod killswitch;
 pub mod network;
+pub mod supervisor;
 pub mod updater;
 
 pub use core::StartProxyRequest;

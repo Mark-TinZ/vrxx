@@ -957,6 +957,25 @@ impl VrxxVpnPage {
             DaemonStatus::Disconnecting => {
                 imp.window_title.set_subtitle(&gettext("Disconnecting..."));
             }
+            DaemonStatus::Reconnecting {
+                attempt,
+                next_retry_in,
+            } => {
+                imp.window_title.set_subtitle(&format!(
+                    "{} ({attempt}, {next_retry_in}s)",
+                    gettext("Reconnecting...")
+                ));
+                if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
+                    w.update_status_state("Connecting", None);
+                }
+            }
+            DaemonStatus::Blocked => {
+                imp.connecting_target_url.replace(None);
+                imp.window_title.set_subtitle(&gettext("Network blocked"));
+                if let Some(w) = self.root().and_downcast::<crate::window::VrxxWindow>() {
+                    w.update_status_state("Error", None);
+                }
+            }
             DaemonStatus::Error => {
                 imp.connecting_target_url.replace(None);
                 imp.window_title.set_subtitle(&gettext("Connection error"));
